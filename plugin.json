@@ -1,0 +1,18 @@
+{
+  "name": "aitheros-apps",
+  "displayName": "AitherOS Apps",
+  "version": "0.1.0",
+  "description": "Discover, inspect, govern, install, wire, and fleet-sync third-party Flatpak and Web Apps on AitherOS via the awnix-apps broker.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Search Flathub and installed apps for a video editor and inspect its sandbox permissions",
+    "Install OBS Studio on AitherOS and wire its WebSocket bridge",
+    "Dry-run a fleet sync of ~/.aither/apps-manifest.json on this node"
+  ],
+  "author": {
+    "name": "Aitherium",
+    "url": "https://aitherium.com"
+  },
+  "homepage": "https://github.com/Aitherium/aitheros-apps-plugin",
+  "repository": "https://github.com/Aitherium/aitheros-apps-plugin"
+}

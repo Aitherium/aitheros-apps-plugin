@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "aitheros-apps": {
+      "command": "awnix-apps",
+      "args": ["mcp-serve"]
+    }
+  }
+}
