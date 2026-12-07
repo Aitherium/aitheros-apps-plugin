@@ -1,0 +1,1866 @@
+#!/usr/bin/env python3
+"""awnix-apps — Agentic Third-Party App Discovery, Governance & Lifecycle Broker for AitherOS.
+
+Unifies:
+  1. Installed .desktop apps (system, user, Flatpak, AitherOS web apps)
+  2. Flathub discovery & user-scoped Flatpak installs (bootc/immutable-OS safe)
+  3. Instant chromeless Web App wrappers via `awnix-open-app`
+  4. Governance / safety-gate checks + audit trail (`~/.aither/apps-audit.jsonl`)
+  5. Fleet-syncable declarative manifest (`~/.aither/apps-manifest.json`)
+  6. Native MCP stdio server (`awnix-apps mcp-serve`) for Aither / awsh-agent / ADK
+
+CLI:
+  awnix-apps search <query> [--source all|installed|flathub|web] [--limit 8] [--json]
+  awnix-apps inspect <app_id_or_name> [--json]
+  awnix-apps install <app_id_or_name> [--mode auto|flatpak|webapp] [--url <url>] [--pin] [--launch] [--yes] [--notify] [--json]
+  awnix-apps uninstall <app_id> [--json]
+  awnix-apps launch <app_id_or_name>
+  awnix-apps list [--json]
+  awnix-apps sync [--dry-run] [--json]
+  awnix-apps update [--json]
+  awnix-apps wire <app_id_or_name> [--json]
+  awnix-apps palette-fallback <query> [--limit 4]
+  awnix-apps mcp-serve
+"""
+from __future__ import annotations
+
+import argparse
+import configparser
+import hashlib
+import json
+import os
+import re
+import shlex
+import shutil
+import socket
+import sqlite3
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+HOME = Path.home()
+AITHER_DIR = HOME / ".aither"
+CACHE_DIR = HOME / ".cache" / "awnix-apps"
+USER_APPS_DIR = HOME / ".local" / "share" / "applications"
+ICONS_DIR = HOME / ".local" / "share" / "icons" / "awnix-apps"
+BRIDGES_DIR = AITHER_DIR / "bridges"
+OPEN_APP_BIN = HOME / ".local" / "bin" / "awnix-open-app"
+AGENT_DO_BIN = HOME / ".local" / "bin" / "awnix-agent-do"
+
+REGISTRY_FILE = AITHER_DIR / "apps-registry.json"
+MANIFEST_FILE = AITHER_DIR / "apps-manifest.json"
+POLICY_FILE = AITHER_DIR / "apps-policy.json"
+AUDIT_FILE = AITHER_DIR / "apps-audit.jsonl"
+AWDECIDE_DB = Path(os.environ.get("AWDECIDE_DB") or str(AITHER_DIR / "awdecide.db"))
+HOTBAR_CFG_FILE = HOME / ".config" / "awnix" / "mmo-hotbar-v2.json"
+HOTBAR_SOCK_PATH = Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp") / "awnix-mmo-hotbar.sock"
+
+FLATHUB_REPO_URL = "https://dl.flathub.org/repo/flathub.flatpakrepo"
+FLATHUB_SEARCH_URL = "https://flathub.org/api/v2/search"
+FLATHUB_APPSTREAM_URL = "https://flathub.org/api/v2/appstream/{app_id}"
+SEARCH_CACHE_TTL_SEC = 600
+
+# Curated instant Web Apps + known agentic bridges for popular third-party apps
+KNOWN_WEB_APPS: Dict[str, Dict[str, Any]] = {
+    "discord": {
+        "name": "Discord",
+        "url": "https://discord.com/app",
+        "flatpak_id": "com.discordapp.Discord",
+        "category": "Network;Chat;",
+        "summary": "Voice, video, and text chat for communities and friends",
+        "agent_bridges": ["discord-mcp (bot token)", "awnix-agent-do chat chips"],
+    },
+    "spotify": {
+        "name": "Spotify",
+        "url": "https://open.spotify.com",
+        "flatpak_id": "com.spotify.Client",
+        "category": "AudioVideo;Music;",
+        "summary": "Music and podcast streaming",
+        "agent_bridges": ["MPRIS D-Bus playback control", "Spotify Web API"],
+    },
+    "slack": {
+        "name": "Slack",
+        "url": "https://app.slack.com/client",
+        "flatpak_id": "com.slack.Slack",
+        "category": "Network;Chat;",
+        "summary": "Team messaging and collaboration",
+        "agent_bridges": ["slack-mcp", "awnix-agent-do chat chips"],
+    },
+    "telegram": {
+        "name": "Telegram",
+        "url": "https://web.telegram.org",
+        "flatpak_id": "org.telegram.desktop",
+        "category": "Network;InstantMessaging;",
+        "summary": "Fast encrypted messaging",
+        "agent_bridges": ["telegram-bot-api"],
+    },
+    "whatsapp": {
+        "name": "WhatsApp",
+        "url": "https://web.whatsapp.com",
+        "flatpak_id": "",
+        "category": "Network;InstantMessaging;",
+        "summary": "WhatsApp Web standalone desktop app",
+        "agent_bridges": ["awnix-agent-do chat chips"],
+    },
+    "notion": {
+        "name": "Notion",
+        "url": "https://www.notion.so",
+        "flatpak_id": "",
+        "category": "Office;ProjectManagement;",
+        "summary": "Notes, docs, and knowledge base",
+        "agent_bridges": ["notion-mcp"],
+    },
+    "figma": {
+        "name": "Figma",
+        "url": "https://www.figma.com",
+        "flatpak_id": "",
+        "category": "Graphics;Design;",
+        "summary": "Collaborative interface design",
+        "agent_bridges": ["figma-mcp"],
+    },
+    "obsidian": {
+        "name": "Obsidian",
+        "url": "",
+        "flatpak_id": "md.obsidian.Obsidian",
+        "category": "Office;",
+        "summary": "Markdown knowledge base",
+        "agent_bridges": ["local vault read/write"],
+    },
+    "obs": {
+        "name": "OBS Studio",
+        "url": "",
+        "flatpak_id": "com.obsproject.Studio",
+        "category": "AudioVideo;Recorder;",
+        "summary": "Live streaming and screen recording",
+        "agent_bridges": ["obs-websocket (:4455)"],
+    },
+    "blender": {
+        "name": "Blender",
+        "url": "",
+        "flatpak_id": "org.blender.Blender",
+        "category": "Graphics;3DGraphics;",
+        "summary": "3D creation suite",
+        "agent_bridges": ["blender-mcp"],
+    },
+    "vlc": {
+        "name": "VLC",
+        "url": "",
+        "flatpak_id": "org.videolan.VLC",
+        "category": "AudioVideo;Player;",
+        "summary": "Cross-platform media player",
+        "agent_bridges": ["MPRIS D-Bus playback control"],
+    },
+    "steam": {
+        "name": "Steam",
+        "url": "",
+        "flatpak_id": "com.valvesoftware.Steam",
+        "category": "Game;",
+        "summary": "PC gaming platform",
+        "agent_bridges": ["game_guard.json posture hook"],
+    },
+    "youtube music": {
+        "name": "YouTube Music",
+        "url": "https://music.youtube.com",
+        "flatpak_id": "",
+        "category": "AudioVideo;Music;",
+        "summary": "YouTube Music standalone desktop app",
+        "agent_bridges": ["MPRIS browser playback control"],
+    },
+    "twitch": {
+        "name": "Twitch",
+        "url": "https://www.twitch.tv",
+        "flatpak_id": "",
+        "category": "AudioVideo;Network;",
+        "summary": "Live streaming platform",
+        "agent_bridges": ["awnix-agent-do web chips"],
+    },
+}
+
+DEFAULT_POLICY: Dict[str, Any] = {
+    "allow_verified_flathub": True,
+    "allow_unverified_flathub": False,
+    "allow_high_risk_auto_approve": False,
+    "allow_webapps": True,
+    "prefer_user_scope": True,
+    "blocked_ids": [],
+}
+
+
+def _ensure_dirs() -> None:
+    AITHER_DIR.mkdir(parents=True, exist_ok=True)
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    USER_APPS_DIR.mkdir(parents=True, exist_ok=True)
+    ICONS_DIR.mkdir(parents=True, exist_ok=True)
+    BRIDGES_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def _load_json(path: Path, default: Any) -> Any:
+    try:
+        if path.is_file():
+            return json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        pass
+    return default
+
+
+def _save_json_atomic(path: Path, data: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    tmp.replace(path)
+
+
+def _audit(event: str, payload: Dict[str, Any]) -> None:
+    _ensure_dirs()
+    entry = {
+        "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "event": event,
+        **payload,
+    }
+    try:
+        with AUDIT_FILE.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+
+
+def _notify(title: str, body: str, timeout_ms: int = 3500) -> None:
+    if shutil.which("notify-send"):
+        try:
+            subprocess.Popen(
+                ["notify-send", "-a", "AitherOS Apps", "-t", str(timeout_ms), title, body],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except Exception:
+            pass
+
+
+def _load_policy() -> Dict[str, Any]:
+    pol = dict(DEFAULT_POLICY)
+    user_pol = _load_json(POLICY_FILE, {})
+    if isinstance(user_pol, dict):
+        pol.update(user_pol)
+    return pol
+
+
+def _slugify(text: str) -> str:
+    slug = re.sub(r"[^a-zA-Z0-9]+", "-", text.strip().lower()).strip("-")
+    return slug[:40] or "app"
+
+
+# ---------------------------------------------------------------------------
+# Installed App Discovery
+# ---------------------------------------------------------------------------
+
+def _desktop_dirs() -> List[Path]:
+    return [
+        USER_APPS_DIR,
+        HOME / ".local/share/flatpak/exports/share/applications",
+        Path("/var/lib/flatpak/exports/share/applications"),
+        Path("/usr/local/share/applications"),
+        Path("/usr/share/applications"),
+    ]
+
+
+def list_installed_flatpaks() -> List[Dict[str, Any]]:
+    if not shutil.which("flatpak"):
+        return []
+    try:
+        res = subprocess.run(
+            ["flatpak", "list", "--app", "--columns=application,name,version,origin,installation"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if res.returncode != 0:
+            return []
+        out: List[Dict[str, Any]] = []
+        for line in res.stdout.splitlines():
+            parts = line.split("\t")
+            if len(parts) < 2 or not parts[0].strip():
+                continue
+            out.append({
+                "app_id": parts[0].strip(),
+                "name": parts[1].strip(),
+                "version": parts[2].strip() if len(parts) > 2 else "",
+                "origin": parts[3].strip() if len(parts) > 3 else "",
+                "installation": parts[4].strip() if len(parts) > 4 else "user",
+                "source": "flatpak",
+                "installed": True,
+            })
+        return out
+    except Exception:
+        return []
+
+
+def list_installed_desktop_apps() -> List[Dict[str, Any]]:
+    seen: set[str] = set()
+    apps: List[Dict[str, Any]] = []
+    for d in _desktop_dirs():
+        if not d.is_dir():
+            continue
+        for f in sorted(d.glob("*.desktop")):
+            if f.name in seen:
+                continue
+            try:
+                text = f.read_text(encoding="utf-8", errors="ignore")
+            except Exception:
+                continue
+            name = ""
+            comment = ""
+            exec_cmd = ""
+            no_display = False
+            hidden = False
+            in_entry = False
+            for line in text.splitlines():
+                s = line.strip()
+                if s.startswith("["):
+                    in_entry = s == "[Desktop Entry]"
+                    continue
+                if not in_entry or "=" not in s:
+                    continue
+                k, v = s.split("=", 1)
+                if k == "Name" and not name:
+                    name = v.strip()
+                elif k == "Comment" and not comment:
+                    comment = v.strip()
+                elif k == "Exec" and not exec_cmd:
+                    exec_cmd = v.strip()
+                elif k == "NoDisplay" and v.strip().lower() == "true":
+                    no_display = True
+                elif k == "Hidden" and v.strip().lower() == "true":
+                    hidden = True
+            if no_display or hidden or not name or not exec_cmd:
+                continue
+            seen.add(f.name)
+            is_webapp = f.name.startswith("awnix-webapp-")
+            apps.append({
+                "app_id": f.stem,
+                "name": name,
+                "summary": comment,
+                "exec": exec_cmd,
+                "desktop_file": str(f),
+                "source": "webapp" if is_webapp else "desktop",
+                "installed": True,
+            })
+    return apps
+
+
+def is_flatpak_installed(app_id: str) -> bool:
+    for fp in list_installed_flatpaks():
+        if fp["app_id"].lower() == app_id.lower():
+            return True
+    return False
+
+
+# ---------------------------------------------------------------------------
+# Flathub Discovery (Fast REST API + Local Cache + Offline Fallback)
+# ---------------------------------------------------------------------------
+
+def _flathub_search_api(query: str, limit: int = 8, timeout: float = 3.0) -> Optional[List[Dict[str, Any]]]:
+    _ensure_dirs()
+    key = hashlib.sha256(f"{query.lower().strip()}:{limit}".encode("utf-8")).hexdigest()[:16]
+    cache_file = CACHE_DIR / f"search_{key}.json"
+    if cache_file.is_file():
+        try:
+            age = time.time() - cache_file.stat().st_mtime
+            if age < SEARCH_CACHE_TTL_SEC:
+                cached = json.loads(cache_file.read_text(encoding="utf-8"))
+                if isinstance(cached, list):
+                    return cached[:limit]
+        except Exception:
+            pass
+
+    payload = json.dumps({"query": query, "filters": []}).encode("utf-8")
+    req = urllib.request.Request(
+        FLATHUB_SEARCH_URL,
+        data=payload,
+        headers={
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "User-Agent": "AitherOS-awnix-apps/1.0",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except Exception:
+        return None
+
+    hits = data.get("hits") if isinstance(data, dict) else []
+    results: List[Dict[str, Any]] = []
+    for h in hits[:limit]:
+        if not isinstance(h, dict):
+            continue
+        app_id = str(h.get("app_id") or "").strip()
+        name = str(h.get("name") or app_id).strip()
+        if not app_id:
+            continue
+        results.append({
+            "app_id": app_id,
+            "name": name,
+            "summary": str(h.get("summary") or "").strip(),
+            "verified": bool(h.get("verification_verified", False)),
+            "verified_website": str(h.get("verification_website") or "").strip(),
+            "verified_login": str(h.get("verification_login_name") or "").strip(),
+            "installs_last_month": int(h.get("installs_last_month") or 0),
+            "icon": str(h.get("icon") or "").strip(),
+            "source": "flathub",
+            "installed": False,
+        })
+    try:
+        _save_json_atomic(cache_file, results)
+    except Exception:
+        pass
+    return results
+
+
+def _flathub_search_cli(query: str, limit: int = 8) -> List[Dict[str, Any]]:
+    if not shutil.which("flatpak"):
+        return []
+    try:
+        res = subprocess.run(
+            ["flatpak", "search", "--columns=application,name,description,version,remotes", query],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        if res.returncode != 0:
+            return []
+        out: List[Dict[str, Any]] = []
+        for line in res.stdout.splitlines():
+            parts = line.split("\t")
+            if len(parts) < 2 or not parts[0].strip() or parts[0].strip() == "Application ID":
+                continue
+            out.append({
+                "app_id": parts[0].strip(),
+                "name": parts[1].strip(),
+                "summary": parts[2].strip() if len(parts) > 2 else "",
+                "version": parts[3].strip() if len(parts) > 3 else "",
+                "verified": False,
+                "source": "flathub",
+                "installed": False,
+            })
+            if len(out) >= limit:
+                break
+        return out
+    except Exception:
+        return []
+
+
+def search_apps(query: str, source: str = "all", limit: int = 8, fast_timeout: float = 3.0) -> Dict[str, Any]:
+    q = query.strip()
+    ql = q.lower()
+    installed_fp_ids = {fp["app_id"].lower() for fp in list_installed_flatpaks()}
+
+    installed_hits: List[Dict[str, Any]] = []
+    if source in ("all", "installed"):
+        for app in list_installed_desktop_apps():
+            hay = f"{app['name']} {app['app_id']} {app.get('summary', '')}".lower()
+            if ql in hay:
+                installed_hits.append(app)
+                if len(installed_hits) >= limit:
+                    break
+
+    flathub_hits: List[Dict[str, Any]] = []
+    if source in ("all", "flathub") and q:
+        api_res = _flathub_search_api(q, limit=limit, timeout=fast_timeout)
+        if api_res is None:
+            api_res = _flathub_search_cli(q, limit=limit)
+        for item in api_res:
+            item["installed"] = item["app_id"].lower() in installed_fp_ids
+            flathub_hits.append(item)
+
+    web_hits: List[Dict[str, Any]] = []
+    if source in ("all", "web") and q:
+        for key, meta in KNOWN_WEB_APPS.items():
+            if not meta.get("url"):
+                continue
+            hay = f"{key} {meta['name']} {meta.get('summary', '')}".lower()
+            if ql in hay or key in ql:
+                web_hits.append({
+                    "app_id": f"webapp:{_slugify(meta['name'])}",
+                    "name": meta["name"],
+                    "url": meta["url"],
+                    "summary": meta["summary"],
+                    "flatpak_id": meta.get("flatpak_id", ""),
+                    "agent_bridges": meta.get("agent_bridges", []),
+                    "source": "webapp",
+                    "installed": (USER_APPS_DIR / f"awnix-webapp-{_slugify(meta['name'])}.desktop").is_file(),
+                })
+
+    return {
+        "query": q,
+        "installed": installed_hits[:limit],
+        "flathub": flathub_hits[:limit],
+        "web": web_hits[:limit],
+    }
+
+
+# ---------------------------------------------------------------------------
+# Flatpak Sandbox Permission Inspection & Governance Helpers
+# ---------------------------------------------------------------------------
+
+def _extract_permission_sections(raw_ini: str) -> str:
+    """Keep only permission-relevant INI sections from flatpak metadata/permissions output."""
+    keep = {"Context", "Session Bus Policy", "System Bus Policy", "Environment"}
+    out_lines: List[str] = []
+    in_kept = False
+    for line in raw_ini.splitlines():
+        s = line.strip()
+        if s.startswith("[") and s.endswith("]"):
+            sec = s[1:-1].strip()
+            in_kept = sec in keep
+            if in_kept:
+                if out_lines:
+                    out_lines.append("")
+                out_lines.append(s)
+        elif in_kept and s:
+            out_lines.append(line)
+    return "\n".join(out_lines).strip() or raw_ini.strip()
+
+
+def _fetch_flatpak_permissions(app_id: str, installed: bool) -> Tuple[str, str]:
+    """Return (raw_permissions_text, source_label) for installed or remote Flathub apps."""
+    if not shutil.which("flatpak") or "." not in app_id:
+        return "", ""
+    if installed:
+        try:
+            res = subprocess.run(
+                ["flatpak", "info", "--show-permissions", app_id],
+                capture_output=True,
+                text=True,
+                timeout=8,
+            )
+            if res.returncode == 0 and res.stdout.strip():
+                return res.stdout.strip(), "installed"
+        except Exception:
+            pass
+
+    # Pre-install inspection via flatpak remote-info (tries --show-permissions if supported,
+    # then standard --show-metadata on user and default remotes).
+    candidates = [
+        ["flatpak", "remote-info", "--user", "--show-metadata", "flathub", app_id],
+        ["flatpak", "remote-info", "--show-metadata", "flathub", app_id],
+        ["flatpak", "remote-info", "--user", "--show-permissions", "flathub", app_id],
+        ["flatpak", "remote-info", "--show-permissions", "flathub", app_id],
+    ]
+    for cmd in candidates:
+        try:
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=12)
+            if res.returncode == 0 and res.stdout.strip():
+                return _extract_permission_sections(res.stdout), "remote-flathub"
+        except Exception:
+            continue
+    return "", ""
+
+
+def _parse_sandbox_permissions(raw_ini: str) -> Dict[str, Any]:
+    """Parse Flatpak INI permissions and classify high-risk sandbox escapes."""
+    if not raw_ini.strip():
+        return {"high_risk": [], "risk_level": "unknown", "parsed": {}}
+
+    cp = configparser.ConfigParser(interpolation=None, strict=False)
+    cp.optionxform = str  # preserve case of D-Bus names
+    try:
+        cp.read_string(raw_ini)
+    except Exception:
+        return {"high_risk": [], "risk_level": "unknown", "parsed": {}}
+
+    high_risk: List[str] = []
+    parsed: Dict[str, Any] = {}
+
+    if cp.has_section("Context"):
+        ctx = cp["Context"]
+        filesystems = [x.strip() for x in ctx.get("filesystems", "").split(";") if x.strip()]
+        devices = [x.strip() for x in ctx.get("devices", "").split(";") if x.strip()]
+        sockets = [x.strip() for x in ctx.get("sockets", "").split(";") if x.strip()]
+        shared = [x.strip() for x in ctx.get("shared", "").split(";") if x.strip()]
+        parsed["filesystems"] = filesystems
+        parsed["devices"] = devices
+        parsed["sockets"] = sockets
+        parsed["shared"] = shared
+
+        for fs in filesystems:
+            if fs.startswith("!"):
+                continue
+            base = fs.split(":", 1)[0].strip()
+            mode = fs.split(":", 1)[1].strip() if ":" in fs else "rw"
+            if base in ("host", "host-os", "host-etc", "/"):
+                high_risk.append(f"filesystem={fs}")
+            elif base == "home" and mode != "ro":
+                high_risk.append(f"filesystem={fs}")
+            elif base in ("xdg-config/autostart", "xdg-data/flatpak"):
+                high_risk.append(f"filesystem={fs}")
+
+        for dev in devices:
+            if dev == "all":
+                high_risk.append("device=all")
+
+        for sock in sockets:
+            if sock in ("system-bus", "session-bus", "ssh-auth", "gpg-agent"):
+                high_risk.append(f"socket={sock}")
+
+    for bus_sec, prefix in (("Session Bus Policy", "talk-name"), ("System Bus Policy", "system-talk-name")):
+        if cp.has_section(bus_sec):
+            bus_items = dict(cp[bus_sec])
+            parsed[bus_sec] = bus_items
+            for bus_name, access in bus_items.items():
+                acc = access.strip().lower()
+                if acc not in ("talk", "own"):
+                    continue
+                if (
+                    bus_name == "org.freedesktop.Flatpak"
+                    or bus_name.startswith("org.freedesktop.Flatpak.")
+                    or bus_name == "org.freedesktop.systemd1"
+                    or bus_name == "*"
+                ):
+                    high_risk.append(f"{prefix}={bus_name}")
+
+    # Deduplicate preserving order
+    seen: set[str] = set()
+    deduped = [x for x in high_risk if not (x in seen or seen.add(x))]
+    return {
+        "high_risk": deduped,
+        "risk_level": "high" if deduped else "low",
+        "parsed": parsed,
+    }
+
+
+def _record_awdecide_decision(
+    app_id: str,
+    name: str,
+    verified: bool,
+    high_risk_permissions: List[str],
+    reason: str,
+) -> Dict[str, Any]:
+    """Emit a governance decision record into ~/.aither/awdecide.db (or fall back to apps-audit.jsonl)."""
+    now = time.time()
+    dec_id = f"awnix-apps:{_slugify(app_id)}:{int(now * 1000)}"
+    payload = {
+        "app_id": app_id,
+        "name": name,
+        "verified": verified,
+        "high_risk_permissions": high_risk_permissions,
+        "reason": reason,
+    }
+    state_sha = hashlib.sha256(
+        json.dumps(
+            {"app_id": app_id, "verified": verified, "high_risk_permissions": sorted(high_risk_permissions)},
+            sort_keys=True,
+        ).encode("utf-8")
+    ).hexdigest()
+    prob = 0.2 if (not verified and high_risk_permissions) else (0.35 if not verified else 0.5)
+
+    if AWDECIDE_DB.is_file():
+        try:
+            conn = sqlite3.connect(str(AWDECIDE_DB), timeout=3.0)
+            try:
+                cols = {row[1] for row in conn.execute("PRAGMA table_info(decisions)")}
+                required = {"id", "ts", "key", "kind", "value", "probability", "backend", "state_sha"}
+                if required.issubset(cols):
+                    conn.execute(
+                        "INSERT INTO decisions (id, ts, key, kind, value, probability, backend, state_sha) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                        (
+                            dec_id,
+                            now,
+                            f"awnix-apps:install:{app_id}",
+                            "governance_confirm",
+                            json.dumps(payload, ensure_ascii=False),
+                            prob,
+                            "awnix-apps",
+                            state_sha,
+                        ),
+                    )
+                    conn.commit()
+                    return {"recorded": True, "backend": str(AWDECIDE_DB), "decision_id": dec_id}
+            finally:
+                conn.close()
+        except Exception:
+            pass
+
+    _audit(
+        "awdecide_fallback",
+        {
+            "decision_id": dec_id,
+            "key": f"awnix-apps:install:{app_id}",
+            "kind": "governance_confirm",
+            "probability": prob,
+            "state_sha": state_sha,
+            **payload,
+        },
+    )
+    return {"recorded": True, "backend": str(AUDIT_FILE), "decision_id": dec_id}
+
+
+def inspect_app(target: str) -> Dict[str, Any]:
+    t = target.strip()
+    tl = t.lower()
+    app_id = t
+    known_meta: Optional[Dict[str, Any]] = None
+
+    if tl in KNOWN_WEB_APPS:
+        known_meta = KNOWN_WEB_APPS[tl]
+        if known_meta.get("flatpak_id"):
+            app_id = known_meta["flatpak_id"]
+    elif "." not in t:
+        # Resolve friendly name via Flathub search
+        s = search_apps(t, source="flathub", limit=3)
+        if s["flathub"]:
+            app_id = s["flathub"][0]["app_id"]
+
+    # Find known bridges if any
+    bridges: List[str] = []
+    for k, meta in KNOWN_WEB_APPS.items():
+        if meta.get("flatpak_id", "").lower() == app_id.lower() or k == tl:
+            bridges = list(meta.get("agent_bridges") or [])
+            known_meta = known_meta or meta
+            break
+
+    info: Dict[str, Any] = {
+        "query": t,
+        "app_id": app_id,
+        "installed": is_flatpak_installed(app_id),
+        "verified": False,
+        "source": "flathub",
+        "agent_bridges": bridges,
+        "webapp_url": (known_meta or {}).get("url", ""),
+    }
+
+    # Fetch Flathub AppStream details
+    if "." in app_id:
+        url = FLATHUB_APPSTREAM_URL.format(app_id=urllib.parse.quote(app_id))
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "AitherOS-awnix-apps/1.0"})
+            with urllib.request.urlopen(req, timeout=4.0) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            if isinstance(data, dict):
+                info["name"] = data.get("name") or app_id
+                info["summary"] = data.get("summary") or ""
+                info["developer_name"] = data.get("developer_name") or ""
+                info["project_license"] = data.get("project_license") or ""
+                info["categories"] = data.get("categories") or []
+                info["urls"] = data.get("urls") or {}
+                meta_v = data.get("metadata") or {}
+                info["verified"] = str(meta_v.get("flathub::verification::verified", "")).lower() == "true"
+                info["verified_website"] = meta_v.get("flathub::verification::website") or ""
+        except Exception:
+            pass
+
+        # Enrich verified flag from search API if appstream metadata omitted it
+        if not info["verified"]:
+            sr = _flathub_search_api(app_id, limit=3, timeout=3.0) or []
+            for h in sr:
+                if h.get("app_id", "").lower() == app_id.lower():
+                    info["verified"] = bool(h.get("verified", False))
+                    info["verified_website"] = h.get("verified_website") or info.get("verified_website", "")
+                    info.setdefault("name", h.get("name"))
+                    info.setdefault("summary", h.get("summary"))
+                    break
+
+    # Fetch Flatpak sandbox permissions (both installed and pre-install via remote-info)
+    raw_perms, perm_src = _fetch_flatpak_permissions(app_id, installed=info["installed"])
+    perm_analysis = _parse_sandbox_permissions(raw_perms)
+    high_risk = perm_analysis["high_risk"]
+    if raw_perms:
+        info["sandbox_permissions"] = raw_perms
+        info["sandbox_permissions_source"] = perm_src
+    info["high_risk_permissions"] = high_risk
+    info["risk_level"] = perm_analysis["risk_level"]
+
+    policy = _load_policy()
+    if app_id in (policy.get("blocked_ids") or []):
+        info["governance"] = {
+            "allowed": False,
+            "auto_approve": False,
+            "risk_level": perm_analysis["risk_level"],
+            "high_risk_permissions": high_risk,
+            "reason": "Blocked by ~/.aither/apps-policy.json",
+        }
+    else:
+        reasons: List[str] = []
+        needs_confirm = False
+        if not info["verified"] and not policy.get("allow_unverified_flathub", False):
+            needs_confirm = True
+            reasons.append("Unverified Flathub publisher")
+        if high_risk and not policy.get("allow_high_risk_auto_approve", False):
+            needs_confirm = True
+            reasons.append(f"High-risk sandbox permissions ({', '.join(high_risk)})")
+
+        if needs_confirm:
+            info["governance"] = {
+                "allowed": True,
+                "auto_approve": False,
+                "risk_level": perm_analysis["risk_level"],
+                "high_risk_permissions": high_risk,
+                "reason": " + ".join(reasons) + " — pass --yes to confirm install",
+            }
+        elif info["verified"] and policy.get("allow_verified_flathub", True):
+            info["governance"] = {
+                "allowed": True,
+                "auto_approve": True,
+                "risk_level": perm_analysis["risk_level"],
+                "high_risk_permissions": high_risk,
+                "reason": "Verified Flathub publisher (user-scoped sandbox)",
+            }
+        else:
+            info["governance"] = {
+                "allowed": True,
+                "auto_approve": True,
+                "risk_level": perm_analysis["risk_level"],
+                "high_risk_permissions": high_risk,
+                "reason": "Allowed by ~/.aither/apps-policy.json",
+            }
+
+    return info
+
+
+# ---------------------------------------------------------------------------
+# Install / Uninstall / Launch / Manifest Sync
+# ---------------------------------------------------------------------------
+
+def _ensure_flathub_user_remote() -> Tuple[bool, str]:
+    if not shutil.which("flatpak"):
+        return False, "flatpak binary not found"
+    res = subprocess.run(
+        ["flatpak", "remote-add", "--user", "--if-not-exists", "flathub", FLATHUB_REPO_URL],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    if res.returncode != 0:
+        return False, (res.stderr or res.stdout).strip()
+    return True, "ok"
+
+
+def _record_installed(entry: Dict[str, Any]) -> None:
+    _ensure_dirs()
+    reg = _load_json(REGISTRY_FILE, {"apps": {}})
+    if not isinstance(reg, dict) or "apps" not in reg:
+        reg = {"apps": {}}
+    reg["apps"][entry["app_id"]] = {
+        **entry,
+        "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    }
+    _save_json_atomic(REGISTRY_FILE, reg)
+
+    manifest = _load_json(MANIFEST_FILE, {"version": 1, "flatpaks": [], "webapps": []})
+    if entry.get("mode") == "flatpak":
+        fps = list(manifest.get("flatpaks") or [])
+        if entry["app_id"] not in fps:
+            fps.append(entry["app_id"])
+            manifest["flatpaks"] = sorted(fps)
+            _save_json_atomic(MANIFEST_FILE, manifest)
+    elif entry.get("mode") == "webapp":
+        was = [w for w in (manifest.get("webapps") or []) if w.get("app_id") != entry["app_id"]]
+        was.append({"app_id": entry["app_id"], "name": entry["name"], "url": entry["url"]})
+        manifest["webapps"] = was
+        _save_json_atomic(MANIFEST_FILE, manifest)
+
+
+def _remove_recorded(app_id: str) -> None:
+    reg = _load_json(REGISTRY_FILE, {"apps": {}})
+    if isinstance(reg, dict) and isinstance(reg.get("apps"), dict):
+        reg["apps"].pop(app_id, None)
+        _save_json_atomic(REGISTRY_FILE, reg)
+    manifest = _load_json(MANIFEST_FILE, {"version": 1, "flatpaks": [], "webapps": []})
+    if isinstance(manifest, dict):
+        manifest["flatpaks"] = [x for x in (manifest.get("flatpaks") or []) if x != app_id]
+        manifest["webapps"] = [w for w in (manifest.get("webapps") or []) if w.get("app_id") != app_id]
+        _save_json_atomic(MANIFEST_FILE, manifest)
+
+
+def _detect_icon_ext(data: bytes, content_type: str) -> Optional[str]:
+    ct = (content_type or "").lower()
+    if data.startswith(b"\x89PNG\r\n\x1a\n") or "image/png" in ct:
+        return "png"
+    if data.startswith(b"\x00\x00\x01\x00") or "image/x-icon" in ct or "image/vnd.microsoft.icon" in ct:
+        return "ico"
+    if data.lstrip().startswith((b"<svg", b"<?xml")) or "image/svg" in ct:
+        return "svg"
+    if data.startswith(b"\xff\xd8\xff") or "image/jpeg" in ct:
+        return "jpg"
+    if data.startswith(b"RIFF") and data[8:12] == b"WEBP":
+        return "webp"
+    return None
+
+
+def _fetch_webapp_icon(name: str, url: str, timeout: float = 3.5) -> str:
+    """Fetch & cache a site favicon into ~/.local/share/icons/awnix-apps/; fallback to 'web-browser'."""
+    _ensure_dirs()
+    slug = _slugify(name)
+    for ext in ("png", "svg", "ico", "jpg", "webp"):
+        existing = ICONS_DIR / f"awnix-webapp-{slug}.{ext}"
+        if existing.is_file() and existing.stat().st_size > 64:
+            return str(existing)
+
+    parsed = urllib.parse.urlparse(url)
+    host = parsed.netloc.strip()
+    scheme = parsed.scheme or "https"
+    if not host:
+        return "web-browser"
+
+    candidates = [
+        f"{scheme}://{host}/apple-touch-icon.png",
+        f"{scheme}://{host}/favicon.png",
+        f"{scheme}://{host}/favicon.ico",
+        f"https://www.google.com/s2/favicons?domain={urllib.parse.quote(host)}&sz=128",
+    ]
+    for cand in candidates:
+        try:
+            req = urllib.request.Request(cand, headers={"User-Agent": "AitherOS-awnix-apps/1.0"})
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                data = resp.read(2 * 1024 * 1024)
+                ct = resp.headers.get("Content-Type", "")
+            if len(data) < 64:
+                continue
+            ext = _detect_icon_ext(data, ct)
+            if not ext:
+                continue
+            dest = ICONS_DIR / f"awnix-webapp-{slug}.{ext}"
+            tmp = dest.with_suffix(dest.suffix + ".tmp")
+            tmp.write_bytes(data)
+            tmp.replace(dest)
+            return str(dest)
+        except Exception:
+            continue
+    return "web-browser"
+
+
+def _notify_hotbar_reload() -> Tuple[bool, str]:
+    """Notify running awnix-mmo-hotbar over its Unix IPC socket if present."""
+    if not HOTBAR_SOCK_PATH.exists():
+        return False, "hotbar_not_running"
+    try:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(1.5)
+        sock.connect(str(HOTBAR_SOCK_PATH))
+        sock.sendall(json.dumps({"action": "reload"}).encode("utf-8"))
+        sock.shutdown(socket.SHUT_WR)
+        raw = sock.recv(8192).decode("utf-8", errors="ignore")
+        sock.close()
+        return True, raw.strip()[:200] or "ok"
+    except Exception as exc:
+        return False, str(exc)
+
+
+def pin_to_hotbar(
+    app_id: str,
+    name: str,
+    cmd: str,
+    *,
+    match: str = "",
+    notify: bool = False,
+) -> Dict[str, Any]:
+    """Persist a custom pinned slot into ~/.config/awnix/mmo-hotbar-v2.json (apps2 page)."""
+    cfg = _load_json(HOTBAR_CFG_FILE, {})
+    if not isinstance(cfg, dict):
+        cfg = {}
+
+    short_label = (name.strip() or app_id)[:10]
+    match_key = (match or _slugify(name)).lower()
+    page_key = "apps2"
+
+    # Check if already pinned in apps1 or apps2
+    target_page = page_key
+    target_idx: Optional[int] = None
+    for pk in ("apps1", "apps2"):
+        slots = cfg.get(pk)
+        if not isinstance(slots, list):
+            continue
+        for i, sl in enumerate(slots):
+            if not isinstance(sl, dict):
+                continue
+            if sl.get("cmd") == cmd or (sl.get("app_id") == app_id and app_id):
+                target_page = pk
+                target_idx = i
+                break
+        if target_idx is not None:
+            break
+
+    if target_idx is None:
+        slots = cfg.get(page_key)
+        if not isinstance(slots, list) or len(slots) != 10:
+            # Ensure a valid 10-slot list so awnix-mmo-hotbar._load_cfg accepts it
+            slots = [
+                {
+                    "key": f"F{i + 1}",
+                    "icon": "\uf135",
+                    "color": "#94A3B8",
+                    "label": f"Slot {i + 1}",
+                    "cmd": "",
+                    "match": "",
+                }
+                for i in range(10)
+            ]
+            cfg[page_key] = slots
+        # Pick last unpinned slot on apps2 (searching from F10 backwards), fallback to F10
+        for i in range(len(slots) - 1, -1, -1):
+            if not isinstance(slots[i], dict) or not slots[i].get("pinned"):
+                target_idx = i
+                break
+        if target_idx is None:
+            target_idx = len(slots) - 1
+
+    cfg[target_page][target_idx] = {
+        "key": f"F{target_idx + 1}",
+        "icon": "\uf135",
+        "color": "#00E5FF",
+        "label": short_label,
+        "cmd": cmd,
+        "match": match_key,
+        "app_id": app_id,
+        "pinned": True,
+    }
+    _save_json_atomic(HOTBAR_CFG_FILE, cfg)
+    reloaded, reload_msg = _notify_hotbar_reload()
+    _audit(
+        "hotbar_pin",
+        {
+            "app_id": app_id,
+            "name": name,
+            "page": target_page,
+            "slot": f"F{target_idx + 1}",
+            "config": str(HOTBAR_CFG_FILE),
+            "ipc_notified": reloaded,
+        },
+    )
+    if notify:
+        _notify("Pinned to Hotbar", f"{short_label} → {target_page.upper()} F{target_idx + 1}")
+    return {
+        "ok": True,
+        "page": target_page,
+        "slot": f"F{target_idx + 1}",
+        "label": short_label,
+        "config": str(HOTBAR_CFG_FILE),
+        "ipc_notified": reloaded,
+        "ipc_detail": reload_msg,
+    }
+
+
+def install_webapp(
+    name: str,
+    url: str,
+    category: str = "Network;",
+    notify: bool = False,
+    pin: bool = False,
+) -> Dict[str, Any]:
+    _ensure_dirs()
+    slug = _slugify(name)
+    app_id = f"webapp:{slug}"
+    desktop_path = USER_APPS_DIR / f"awnix-webapp-{slug}.desktop"
+    exec_line = f"{OPEN_APP_BIN} {shlex.quote(url)}"
+    icon_value = _fetch_webapp_icon(name, url)
+    desktop_content = (
+        "[Desktop Entry]\n"
+        "Type=Application\n"
+        f"Name={name}\n"
+        f"Comment={name} (AitherOS Web App)\n"
+        f"Exec={exec_line}\n"
+        f"Icon={icon_value}\n"
+        "Terminal=false\n"
+        f"Categories={category}\n"
+        f"StartupWMClass=awnix-app-{slug}\n"
+    )
+    desktop_path.write_text(desktop_content, encoding="utf-8")
+    if shutil.which("update-desktop-database"):
+        subprocess.run(["update-desktop-database", str(USER_APPS_DIR)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    pin_res: Optional[Dict[str, Any]] = None
+    if pin:
+        pin_res = pin_to_hotbar(app_id, name, exec_line, match=f"awnix-app-{slug}", notify=notify)
+
+    entry = {
+        "app_id": app_id,
+        "name": name,
+        "mode": "webapp",
+        "url": url,
+        "icon": icon_value,
+        "desktop_file": str(desktop_path),
+        "pinned": bool(pin_res and pin_res.get("ok")),
+    }
+    if pin_res:
+        entry["hotbar_pin"] = pin_res
+    _record_installed(entry)
+    _audit("install", {"mode": "webapp", "app_id": app_id, "name": name, "url": url, "icon": icon_value, "pinned": entry["pinned"], "status": "ok"})
+    if notify:
+        _notify(f"{name} Ready", "Added as an AitherOS standalone Web App.")
+    return {"ok": True, **entry}
+
+
+def install_app(
+    target: str,
+    *,
+    mode: str = "auto",
+    url: str = "",
+    yes: bool = False,
+    pin: bool = False,
+    launch: bool = False,
+    notify: bool = False,
+) -> Dict[str, Any]:
+    t = target.strip()
+    tl = t.lower()
+
+    if mode == "webapp":
+        meta = KNOWN_WEB_APPS.get(tl, {})
+        target_url = url or meta.get("url", "")
+        app_name = meta.get("name") or t
+        if not target_url:
+            return {"ok": False, "error": f"No Web App URL known for '{t}'. Pass --url https://..."}
+        res = install_webapp(app_name, target_url, meta.get("category", "Network;"), notify=notify, pin=pin)
+        if launch and res.get("ok"):
+            launch_app(res["app_id"])
+        return res
+
+    # Flatpak / auto path
+    meta = KNOWN_WEB_APPS.get(tl)
+    if mode == "auto" and meta and not meta.get("flatpak_id") and meta.get("url"):
+        res = install_webapp(meta["name"], meta["url"], meta.get("category", "Network;"), notify=notify, pin=pin)
+        if launch and res.get("ok"):
+            launch_app(res["app_id"])
+        return res
+
+    info = inspect_app(t)
+    app_id = info["app_id"]
+    name = info.get("name") or app_id
+    gov = info.get("governance") or {}
+    high_risk = list(gov.get("high_risk_permissions") or info.get("high_risk_permissions") or [])
+
+    if not gov.get("allowed", False):
+        _audit("install_blocked", {"app_id": app_id, "reason": gov.get("reason")})
+        return {"ok": False, "app_id": app_id, "error": gov.get("reason", "Blocked by policy")}
+
+    if not gov.get("auto_approve", False) and not yes:
+        dec_meta = _record_awdecide_decision(
+            app_id=app_id,
+            name=name,
+            verified=bool(info.get("verified", False)),
+            high_risk_permissions=high_risk,
+            reason=str(gov.get("reason") or "Requires explicit confirmation"),
+        )
+        _audit(
+            "install_needs_confirm",
+            {
+                "app_id": app_id,
+                "verified": info.get("verified", False),
+                "high_risk_permissions": high_risk,
+                "reason": gov.get("reason"),
+                "decision_id": dec_meta.get("decision_id"),
+            },
+        )
+        return {
+            "ok": False,
+            "needs_confirmation": True,
+            "app_id": app_id,
+            "name": name,
+            "verified": info.get("verified", False),
+            "risk_level": gov.get("risk_level", "unknown"),
+            "high_risk_permissions": high_risk,
+            "reason": gov.get("reason"),
+            "governance_decision": dec_meta,
+            "hint": f"Re-run with: awnix-apps install {app_id} --yes",
+        }
+
+    ok_remote, err_remote = _ensure_flathub_user_remote()
+    if not ok_remote:
+        return {"ok": False, "app_id": app_id, "error": f"Failed to configure Flathub remote: {err_remote}"}
+
+    if info.get("installed"):
+        pin_res = pin_to_hotbar(app_id, name, f"flatpak run {app_id}", match=name.lower(), notify=notify) if pin else None
+        entry: Dict[str, Any] = {
+            "app_id": app_id,
+            "name": name,
+            "mode": "flatpak",
+            "verified": info.get("verified", False),
+            "agent_bridges": info.get("agent_bridges", []),
+            "pinned": bool(pin_res and pin_res.get("ok")),
+        }
+        if pin_res:
+            entry["hotbar_pin"] = pin_res
+        _record_installed(entry)
+        if notify:
+            _notify(f"{name} Already Installed", f"{app_id} is ready to launch.")
+        if launch:
+            launch_app(app_id)
+        return {"ok": True, "already_installed": True, **entry}
+
+    if notify:
+        _notify(f"Installing {name}…", f"Fetching {app_id} from Flathub (user sandbox)")
+
+    cmd = ["flatpak", "install", "--user", "-y", "--noninteractive", "flathub", app_id]
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout).strip()
+        _audit("install_failed", {"app_id": app_id, "error": err[:400]})
+        if notify:
+            _notify(f"Install Failed: {name}", err[:140])
+        return {"ok": False, "app_id": app_id, "error": err}
+
+    pin_res = pin_to_hotbar(app_id, name, f"flatpak run {app_id}", match=name.lower(), notify=notify) if pin else None
+    entry = {
+        "app_id": app_id,
+        "name": name,
+        "mode": "flatpak",
+        "verified": info.get("verified", False),
+        "agent_bridges": info.get("agent_bridges", []),
+        "pinned": bool(pin_res and pin_res.get("ok")),
+    }
+    if pin_res:
+        entry["hotbar_pin"] = pin_res
+    _record_installed(entry)
+    _audit("install", {"mode": "flatpak", "app_id": app_id, "name": name, "verified": info.get("verified", False), "pinned": entry["pinned"], "status": "ok"})
+    if notify:
+        _notify(f"{name} Installed", f"{app_id} is now available in Alt+Space (awnix-palette).")
+    if launch:
+        launch_app(app_id)
+    return {"ok": True, "already_installed": False, **entry}
+
+
+def uninstall_app(app_id: str) -> Dict[str, Any]:
+    if app_id.startswith("webapp:"):
+        slug = app_id.split(":", 1)[1]
+        dp = USER_APPS_DIR / f"awnix-webapp-{slug}.desktop"
+        if dp.is_file():
+            dp.unlink()
+        _remove_recorded(app_id)
+        _audit("uninstall", {"mode": "webapp", "app_id": app_id, "status": "ok"})
+        return {"ok": True, "app_id": app_id, "mode": "webapp"}
+
+    proc = subprocess.run(
+        ["flatpak", "uninstall", "--user", "-y", "--noninteractive", app_id],
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    if proc.returncode != 0:
+        return {"ok": False, "app_id": app_id, "error": (proc.stderr or proc.stdout).strip()}
+    _remove_recorded(app_id)
+    _audit("uninstall", {"mode": "flatpak", "app_id": app_id, "status": "ok"})
+    return {"ok": True, "app_id": app_id, "mode": "flatpak"}
+
+
+def launch_app(target: str) -> Dict[str, Any]:
+    t = target.strip()
+    if t.startswith("webapp:"):
+        slug = t.split(":", 1)[1]
+        reg = _load_json(REGISTRY_FILE, {"apps": {}}).get("apps", {})
+        url = (reg.get(t) or {}).get("url", "")
+        if not url:
+            for meta in KNOWN_WEB_APPS.values():
+                if _slugify(meta["name"]) == slug and meta.get("url"):
+                    url = meta["url"]
+                    break
+        if not url:
+            return {"ok": False, "error": f"No URL found for {t}"}
+        subprocess.Popen(
+            [str(OPEN_APP_BIN), url],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        return {"ok": True, "launched": t, "mode": "webapp"}
+
+    # Check if Flatpak
+    app_id = KNOWN_WEB_APPS.get(t.lower(), {}).get("flatpak_id") or t
+    if is_flatpak_installed(app_id):
+        subprocess.Popen(
+            ["flatpak", "run", app_id],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        return {"ok": True, "launched": app_id, "mode": "flatpak"}
+
+    return {"ok": False, "error": f"App '{t}' is not installed"}
+
+
+def sync_manifest(dry_run: bool = False) -> Dict[str, Any]:
+    manifest = _load_json(MANIFEST_FILE, {"version": 1, "flatpaks": [], "webapps": []})
+    installed_fps = {fp["app_id"].lower() for fp in list_installed_flatpaks()}
+    actions: List[Dict[str, Any]] = []
+
+    for fp_id in manifest.get("flatpaks") or []:
+        if fp_id.lower() in installed_fps:
+            actions.append({"app_id": fp_id, "mode": "flatpak", "action": "present"})
+        elif dry_run:
+            actions.append({"app_id": fp_id, "mode": "flatpak", "action": "would_install"})
+        else:
+            res = install_app(fp_id, mode="flatpak", yes=True)
+            actions.append({"app_id": fp_id, "mode": "flatpak", "action": "installed" if res.get("ok") else "failed", "result": res})
+
+    for wa in manifest.get("webapps") or []:
+        slug = _slugify(wa.get("name") or wa.get("app_id", ""))
+        dp = USER_APPS_DIR / f"awnix-webapp-{slug}.desktop"
+        if dp.is_file():
+            actions.append({"app_id": wa.get("app_id"), "mode": "webapp", "action": "present"})
+        elif dry_run:
+            actions.append({"app_id": wa.get("app_id"), "mode": "webapp", "action": "would_install"})
+        else:
+            res = install_webapp(wa["name"], wa["url"])
+            actions.append({"app_id": wa.get("app_id"), "mode": "webapp", "action": "installed" if res.get("ok") else "failed"})
+
+    return {"ok": True, "dry_run": dry_run, "manifest": str(MANIFEST_FILE), "actions": actions}
+
+
+def update_apps() -> Dict[str, Any]:
+    """Update all user-scoped Flatpaks via `flatpak update --user -y`."""
+    if not shutil.which("flatpak"):
+        return {"ok": False, "error": "flatpak binary not found"}
+    cmd = ["flatpak", "update", "--user", "-y", "--noninteractive"]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+    except Exception as exc:
+        _audit("update_failed", {"error": str(exc)})
+        return {"ok": False, "error": str(exc)}
+    out = (proc.stdout or "").strip()
+    err = (proc.stderr or "").strip()
+    ok = proc.returncode == 0
+    _audit("update", {"ok": ok, "returncode": proc.returncode})
+    return {
+        "ok": ok,
+        "command": " ".join(cmd),
+        "returncode": proc.returncode,
+        "stdout": out,
+        "stderr": err,
+    }
+
+
+def _probe_mpris_players() -> Dict[str, Any]:
+    """Probe active MPRIS D-Bus media players via playerctl or gdbus."""
+    players: List[str] = []
+    method = "none"
+    if shutil.which("playerctl"):
+        method = "playerctl"
+        try:
+            res = subprocess.run(["playerctl", "-l"], capture_output=True, text=True, timeout=3)
+            if res.returncode == 0:
+                players = [ln.strip() for ln in res.stdout.splitlines() if ln.strip()]
+        except Exception:
+            pass
+    elif shutil.which("gdbus"):
+        method = "gdbus"
+        try:
+            res = subprocess.run(
+                [
+                    "gdbus",
+                    "call",
+                    "--session",
+                    "--dest",
+                    "org.freedesktop.DBus",
+                    "--object-path",
+                    "/org/freedesktop/DBus",
+                    "--method",
+                    "org.freedesktop.DBus.ListNames",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=3,
+            )
+            if res.returncode == 0:
+                players = re.findall(r"org\.mpris\.MediaPlayer2\.([A-Za-z0-9_.-]+)", res.stdout)
+        except Exception:
+            pass
+    return {
+        "available": method != "none",
+        "method": method,
+        "active_players": players,
+    }
+
+
+def _probe_tcp_port(host: str, port: int, timeout: float = 1.0) -> Tuple[bool, str]:
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True, f"tcp://{host}:{port} reachable"
+    except Exception as exc:
+        return False, str(exc)
+
+
+def _scaffold_bridge_file(filename: str, template: Dict[str, Any]) -> Dict[str, Any]:
+    _ensure_dirs()
+    path = BRIDGES_DIR / filename
+    if path.is_file():
+        return {"path": str(path), "status": "existing"}
+    _save_json_atomic(path, template)
+    return {"path": str(path), "status": "created"}
+
+
+def wire_app(target: str) -> Dict[str, Any]:
+    """Probe and scaffold post-install agentic bridges (MPRIS, OBS WebSocket, Discord MCP, etc.)."""
+    _ensure_dirs()
+    t = target.strip()
+    tl = t.lower()
+    app_id = t
+    name = t
+    known_key = ""
+    known_meta: Dict[str, Any] = {}
+
+    for k, meta in KNOWN_WEB_APPS.items():
+        if tl == k or tl == meta.get("flatpak_id", "").lower() or tl == f"webapp:{_slugify(meta['name'])}":
+            known_key = k
+            known_meta = meta
+            app_id = meta.get("flatpak_id") or f"webapp:{_slugify(meta['name'])}"
+            name = meta.get("name") or t
+            break
+
+    known_bridges = list(known_meta.get("agent_bridges") or [])
+    probes: Dict[str, Any] = {}
+    scaffolds: List[Dict[str, Any]] = []
+    hay = f"{tl} {app_id.lower()} {known_key} {' '.join(known_bridges).lower()}"
+
+    # 1. MPRIS D-Bus check (media players or explicit probe)
+    if any(tok in hay for tok in ("mpris", "spotify", "vlc", "youtube music", "music", "player")):
+        mpris = _probe_mpris_players()
+        matched = [p for p in mpris["active_players"] if (known_key and known_key.split()[0] in p.lower()) or tl in p.lower()]
+        mpris["app_active"] = bool(matched)
+        mpris["matched_players"] = matched
+        probes["mpris_dbus"] = mpris
+
+    # 2. OBS WebSocket :4455 probe + scaffold
+    if any(tok in hay for tok in ("obs", "com.obsproject.studio", "obs-websocket")):
+        ok_obs, detail_obs = _probe_tcp_port("127.0.0.1", 4455, timeout=1.0)
+        probes["obs_websocket"] = {
+            "endpoint": "ws://127.0.0.1:4455",
+            "reachable": ok_obs,
+            "detail": detail_obs,
+        }
+        scaffolds.append(
+            _scaffold_bridge_file(
+                "obs-websocket.json",
+                {
+                    "app_id": "com.obsproject.Studio",
+                    "bridge": "obs-websocket",
+                    "endpoint": "ws://127.0.0.1:4455",
+                    "password_env": "OBS_WEBSOCKET_PASSWORD",
+                    "enabled": ok_obs,
+                    "notes": "Enable Tools -> WebSocket Server Settings (port 4455) in OBS Studio.",
+                },
+            )
+        )
+
+    # 3. Discord MCP / webhook config scaffold
+    if any(tok in hay for tok in ("discord", "com.discordapp.discord")):
+        scaffolds.append(
+            _scaffold_bridge_file(
+                "discord-mcp.json",
+                {
+                    "app_id": app_id,
+                    "bridge": "discord-mcp",
+                    "bot_token_env": "DISCORD_BOT_TOKEN",
+                    "webhook_url": "",
+                    "default_guild_id": "",
+                    "default_channel_id": "",
+                    "enabled": False,
+                    "notes": "Set DISCORD_BOT_TOKEN or webhook_url and enable to connect Discord to Aither.",
+                },
+            )
+        )
+        probes["discord_bridge"] = {
+            "bot_token_env_set": bool(os.environ.get("DISCORD_BOT_TOKEN")),
+            "config_path": str(BRIDGES_DIR / "discord-mcp.json"),
+        }
+
+    # 4. Generic scaffold for other known bridge-capable apps (Slack, Notion, Figma, Blender, etc.)
+    if not scaffolds and known_bridges:
+        slug = _slugify(known_key or name or app_id)
+        scaffolds.append(
+            _scaffold_bridge_file(
+                f"{slug}-bridge.json",
+                {
+                    "app_id": app_id,
+                    "name": name,
+                    "bridges": known_bridges,
+                    "enabled": False,
+                },
+            )
+        )
+
+    # Fallback: if no specific probe ran, run lightweight MPRIS check so wire always gives live signal
+    if not probes:
+        probes["mpris_dbus"] = _probe_mpris_players()
+
+    res = {
+        "ok": True,
+        "app_id": app_id,
+        "name": name,
+        "bridges_dir": str(BRIDGES_DIR),
+        "known_bridges": known_bridges,
+        "probes": probes,
+        "scaffolds": scaffolds,
+    }
+    _audit("wire", {"app_id": app_id, "name": name, "scaffolds": [s["path"] for s in scaffolds]})
+    return res
+
+
+def palette_fallback_items(query: str, limit: int = 4) -> List[Dict[str, str]]:
+    """Return ready-to-render awnix-palette items for zero-miss discovery."""
+    q = query.strip()
+    if len(q) < 2:
+        return []
+    res = search_apps(q, source="all", limit=limit, fast_timeout=1.6)
+    items: List[Dict[str, str]] = []
+    self_bin = shlex.quote(str(HOME / ".local/bin/awnix-apps"))
+
+    for fh in res.get("flathub") or []:
+        if fh.get("installed"):
+            continue
+        badge = "Flathub · Verified" if fh.get("verified") else "Flathub"
+        app_id = fh["app_id"]
+        name = fh["name"]
+        summary = fh.get("summary") or app_id
+        yes_flag = "" if fh.get("verified") else " --yes"
+        items.append({
+            "id": f"install-flathub-{app_id}",
+            "title": f"Install {name} ({badge})",
+            "subtitle": f"{summary} — {app_id}",
+            "group": "Install with Aither",
+            "kind": "action",
+            "cmd": f"{self_bin} install {shlex.quote(app_id)} --mode flatpak --launch --notify{yes_flag}",
+        })
+        if len(items) >= max(2, limit - 2):
+            break
+
+    for wa in res.get("web") or []:
+        if wa.get("installed"):
+            continue
+        items.append({
+            "id": f"install-webapp-{_slugify(wa['name'])}",
+            "title": f"Open {wa['name']} as Web App (Instant)",
+            "subtitle": f"Wrap {wa['url']} as a standalone AitherOS window",
+            "group": "Install with Aither",
+            "kind": "web",
+            "cmd": f"{self_bin} install {shlex.quote(wa['name'].lower())} --mode webapp --launch --notify",
+        })
+        break
+
+    # Always offer agentic setup via awnix-agent-do
+    prompt = f"Discover, inspect permissions, install, and configure '{q}' for AitherOS using awnix-apps."
+    items.append({
+        "id": f"agent-install-{_slugify(q)}",
+        "title": f"Ask Aither to install & set up '{q}'",
+        "subtitle": "Agentic discovery, safety check & hotbar/MCP wiring via awsh-agent",
+        "group": "Install with Aither",
+        "kind": "agent",
+        "cmd": f"{shlex.quote(str(AGENT_DO_BIN))} --prompt {shlex.quote(prompt)}",
+    })
+    return items[:limit]
+
+
+# ---------------------------------------------------------------------------
+# MCP Stdio Server (JSON-RPC 2.0) for Aither / awsh-agent / ADK / Antigravity
+# ---------------------------------------------------------------------------
+
+MCP_TOOLS = [
+    {
+        "name": "apps_search",
+        "description": "Search installed desktop apps, Flathub (with verified publisher badges), and AitherOS Web Apps.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "App name or category (e.g. 'discord', 'video editor')"},
+                "source": {"type": "string", "enum": ["all", "installed", "flathub", "web"], "default": "all"},
+                "limit": {"type": "integer", "default": 6},
+            },
+            "required": ["query"],
+        },
+    },
+    {
+        "name": "apps_inspect",
+        "description": "Inspect an app's Flathub verification, sandbox permissions, governance policy, and known agentic bridges.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "app": {"type": "string", "description": "App name or Flatpak ID (e.g. 'discord' or 'com.discordapp.Discord')"},
+            },
+            "required": ["app"],
+        },
+    },
+    {
+        "name": "apps_install",
+        "description": "Install a third-party app via user-scoped Flatpak (bootc-safe) or as a standalone AitherOS Web App.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "app": {"type": "string", "description": "App name or Flatpak ID"},
+                "mode": {"type": "string", "enum": ["auto", "flatpak", "webapp"], "default": "auto"},
+                "url": {"type": "string", "description": "Optional URL when mode='webapp'"},
+                "pin": {"type": "boolean", "default": False, "description": "Pin installed app to AitherOS MMO hotbar"},
+                "launch": {"type": "boolean", "default": False},
+                "yes": {"type": "boolean", "default": False, "description": "Confirm unverified or high-risk Flatpak installs"},
+            },
+            "required": ["app"],
+        },
+    },
+    {
+        "name": "apps_uninstall",
+        "description": "Uninstall a user-scoped Flatpak or AitherOS Web App and remove it from the manifest.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"app_id": {"type": "string"}},
+            "required": ["app_id"],
+        },
+    },
+    {
+        "name": "apps_launch",
+        "description": "Launch an installed Flatpak or AitherOS Web App.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"app": {"type": "string"}},
+            "required": ["app"],
+        },
+    },
+    {
+        "name": "apps_list",
+        "description": "List installed user Flatpaks and AitherOS-managed apps.",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "apps_sync",
+        "description": "Reconcile ~/.aither/apps-manifest.json on this node (idempotent fleet sync).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"dry_run": {"type": "boolean", "default": False}},
+        },
+    },
+    {
+        "name": "apps_update",
+        "description": "Update all user-scoped Flatpak apps via `flatpak update --user -y`.",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "apps_wire",
+        "description": "Probe and scaffold post-install agentic bridges (MPRIS D-Bus, OBS WebSocket :4455, Discord MCP/webhook) under ~/.aither/bridges/.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "app": {"type": "string", "description": "App name or Flatpak ID (e.g. 'obs', 'discord', 'spotify')"},
+            },
+            "required": ["app"],
+        },
+    },
+]
+
+
+def _mcp_dispatch(name: str, args: Dict[str, Any]) -> Any:
+    if name == "apps_search":
+        return search_apps(str(args.get("query", "")), source=str(args.get("source", "all")), limit=int(args.get("limit", 6)))
+    if name == "apps_inspect":
+        return inspect_app(str(args.get("app", "")))
+    if name == "apps_install":
+        return install_app(
+            str(args.get("app", "")),
+            mode=str(args.get("mode", "auto")),
+            url=str(args.get("url", "")),
+            pin=bool(args.get("pin", False)),
+            launch=bool(args.get("launch", False)),
+            yes=bool(args.get("yes", False)),
+            notify=True,
+        )
+    if name == "apps_uninstall":
+        return uninstall_app(str(args.get("app_id", "")))
+    if name == "apps_launch":
+        return launch_app(str(args.get("app", "")))
+    if name == "apps_list":
+        return {"flatpaks": list_installed_flatpaks(), "registry": _load_json(REGISTRY_FILE, {"apps": {}})}
+    if name == "apps_sync":
+        return sync_manifest(dry_run=bool(args.get("dry_run", False)))
+    if name == "apps_update":
+        return update_apps()
+    if name == "apps_wire":
+        return wire_app(str(args.get("app", "")))
+    raise ValueError(f"Unknown tool: {name}")
+
+
+def serve_mcp() -> int:
+    for raw in sys.stdin:
+        line = raw.strip()
+        if not line:
+            continue
+        try:
+            msg = json.loads(line)
+        except Exception:
+            continue
+        req_id = msg.get("id")
+        method = msg.get("method")
+        params = msg.get("params") or {}
+        if method == "notifications/initialized":
+            continue
+        try:
+            if method == "initialize":
+                result = {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "awnix-apps", "version": "1.0.0"},
+                }
+            elif method == "tools/list":
+                result = {"tools": MCP_TOOLS}
+            elif method == "tools/call":
+                out = _mcp_dispatch(str(params.get("name", "")), params.get("arguments") or {})
+                result = {"content": [{"type": "text", "text": json.dumps(out, indent=2, ensure_ascii=False)}]}
+            else:
+                result = {}
+            resp = {"jsonrpc": "2.0", "id": req_id, "result": result}
+        except Exception as exc:
+            resp = {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32000, "message": str(exc)}}
+        if req_id is not None:
+            sys.stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
+            sys.stdout.flush()
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# CLI Entrypoint
+# ---------------------------------------------------------------------------
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = argparse.ArgumentParser(prog="awnix-apps", description="AitherOS Agentic App Broker")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_search = sub.add_parser("search", help="Search installed, Flathub, and Web Apps")
+    p_search.add_argument("query")
+    p_search.add_argument("--source", choices=["all", "installed", "flathub", "web"], default="all")
+    p_search.add_argument("--limit", type=int, default=8)
+    p_search.add_argument("--json", action="store_true")
+
+    p_insp = sub.add_parser("inspect", help="Inspect app verification, sandbox & agentic bridges")
+    p_insp.add_argument("app")
+    p_insp.add_argument("--json", action="store_true")
+
+    p_inst = sub.add_parser("install", help="Install an app via Flatpak (user) or Web App")
+    p_inst.add_argument("app")
+    p_inst.add_argument("--mode", choices=["auto", "flatpak", "webapp"], default="auto")
+    p_inst.add_argument("--url", default="")
+    p_inst.add_argument("--pin", action="store_true")
+    p_inst.add_argument("--launch", action="store_true")
+    p_inst.add_argument("--yes", action="store_true")
+    p_inst.add_argument("--notify", action="store_true")
+    p_inst.add_argument("--json", action="store_true")
+
+    p_uninst = sub.add_parser("uninstall", help="Uninstall a Flatpak or Web App")
+    p_uninst.add_argument("app_id")
+    p_uninst.add_argument("--json", action="store_true")
+
+    p_launch = sub.add_parser("launch", help="Launch an installed app")
+    p_launch.add_argument("app")
+
+    p_list = sub.add_parser("list", help="List installed Flatpaks & AitherOS registry")
+    p_list.add_argument("--json", action="store_true")
+
+    p_sync = sub.add_parser("sync", help="Reconcile ~/.aither/apps-manifest.json")
+    p_sync.add_argument("--dry-run", action="store_true")
+    p_sync.add_argument("--json", action="store_true")
+
+    p_upd = sub.add_parser("update", help="Update all user-scoped Flatpak apps")
+    p_upd.add_argument("--json", action="store_true")
+
+    p_wire = sub.add_parser("wire", help="Probe & scaffold post-install agentic bridges for an app")
+    p_wire.add_argument("app")
+    p_wire.add_argument("--json", action="store_true")
+
+    p_pf = sub.add_parser("palette-fallback", help="Emit zero-miss awnix-palette JSON items")
+    p_pf.add_argument("query")
+    p_pf.add_argument("--limit", type=int, default=4)
+
+    sub.add_parser("mcp-serve", help="Run as an MCP stdio JSON-RPC server")
+
+    args = parser.parse_args(argv)
+
+    if args.cmd == "mcp-serve":
+        return serve_mcp()
+
+    if args.cmd == "palette-fallback":
+        print(json.dumps(palette_fallback_items(args.query, limit=args.limit), ensure_ascii=False))
+        return 0
+
+    if args.cmd == "search":
+        res = search_apps(args.query, source=args.source, limit=args.limit)
+        if args.json:
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+        else:
+            if res["installed"]:
+                print("Installed:")
+                for a in res["installed"]:
+                    print(f"  [installed] {a['name']} ({a['app_id']})")
+            if res["flathub"]:
+                print("Flathub:")
+                for a in res["flathub"]:
+                    v = "✓ verified" if a.get("verified") else "unverified"
+                    st = "installed" if a.get("installed") else "available"
+                    print(f"  [{st} · {v}] {a['name']} — {a['app_id']}: {a.get('summary', '')}")
+            if res["web"]:
+                print("Web Apps (instant):")
+                for a in res["web"]:
+                    print(f"  [webapp] {a['name']} — {a['url']}")
+        return 0
+
+    if args.cmd == "inspect":
+        res = inspect_app(args.app)
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0
+
+    if args.cmd == "install":
+        res = install_app(
+            args.app,
+            mode=args.mode,
+            url=args.url,
+            yes=args.yes,
+            pin=args.pin,
+            launch=args.launch,
+            notify=args.notify,
+        )
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0 if res.get("ok") else 1
+
+    if args.cmd == "uninstall":
+        res = uninstall_app(args.app_id)
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0 if res.get("ok") else 1
+
+    if args.cmd == "launch":
+        res = launch_app(args.app)
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0 if res.get("ok") else 1
+
+    if args.cmd == "list":
+        res = {"flatpaks": list_installed_flatpaks(), "registry": _load_json(REGISTRY_FILE, {"apps": {}})}
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0
+
+    if args.cmd == "sync":
+        res = sync_manifest(dry_run=args.dry_run)
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0
+
+    if args.cmd == "update":
+        res = update_apps()
+        if args.json:
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+        else:
+            if res.get("stdout"):
+                print(res["stdout"])
+            if res.get("stderr"):
+                print(res["stderr"], file=sys.stderr)
+            if res.get("error"):
+                print(f"Error: {res['error']}", file=sys.stderr)
+        return 0 if res.get("ok") else 1
+
+    if args.cmd == "wire":
+        res = wire_app(args.app)
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0 if res.get("ok") else 1
+
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,8 +1,11 @@
 {
   "mcpServers": {
     "aitheros-apps": {
-      "command": "awnix-apps",
-      "args": ["mcp-serve"]
+      "command": "sh",
+      "args": [
+        "-c",
+        "BIN=$(command -v awnix-apps 2>/dev/null || find \"${HOME}/.gemini/config/plugins\" -maxdepth 3 -path '*/bin/awnix-apps' -type f 2>/dev/null | head -n 1); exec python3 \"$BIN\" mcp-serve"
+      ]
     }
   }
 }

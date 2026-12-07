@@ -1,0 +1,57 @@
+name: Validate & Test AitherOS Apps Plugin
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install pytest
+        run: python -m pip install --upgrade pytest
+
+      - name: Validate plugin.json and mcp_config.json
+        run: |
+          python3 - <<'EOF'
+          import json
+          from pathlib import Path
+
+          allowed = {
+              "name", "displayName", "version", "description", "logo",
+              "suggestedPrompts", "author", "homepage", "repository", "disabled"
+          }
+          manifest = json.loads(Path("plugin.json").read_text(encoding="utf-8"))
+          extra = set(manifest) - allowed
+          assert not extra, f"Unknown top-level plugin.json keys: {extra}"
+          assert manifest["name"] == "aitheros-apps"
+          assert Path(manifest["logo"]).is_file(), "Missing logo file"
+          mcp = json.loads(Path("mcp_config.json").read_text(encoding="utf-8"))
+          assert "aitheros-apps" in mcp.get("mcpServers", {}), "Missing aitheros-apps MCP server"
+          print("plugin.json & mcp_config.json schema OK")
+          EOF
+
+      - name: Syntax check & MCP stdio smoke test
+        run: |
+          python3 -m py_compile bin/awnix-apps
+          printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}\n{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}\n' \
+            | python3 bin/awnix-apps mcp-serve \
+            | python3 -c '
+          import json, sys
+          lines = [json.loads(l) for l in sys.stdin if l.strip()]
+          assert lines[0]["result"]["serverInfo"]["name"] == "awnix-apps"
+          tools = [t["name"] for t in lines[1]["result"]["tools"]]
+          assert len(tools) == 9, f"Expected 9 MCP tools, got {tools}"
+          print("MCP stdio OK:", tools)
+          '
+
+      - name: Run unit tests
+        run: pytest -v tests/
