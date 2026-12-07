@@ -58,7 +58,9 @@ def test_high_risk_permission_parser():
         "[Session Bus Policy]\n"
         "org.freedesktop.Flatpak=talk\n"
     )
-    risks = mod._parse_high_risk_permissions(sample)
+    res = mod._parse_sandbox_permissions(sample)
+    risks = res["high_risk"]
+    assert res["risk_level"] == "high"
     assert "filesystem=host" in risks
     assert "device=all" in risks
     assert "talk-name=org.freedesktop.Flatpak" in risks

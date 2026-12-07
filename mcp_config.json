@@ -1,10 +1,10 @@
 {
   "mcpServers": {
     "aitheros-apps": {
-      "command": "sh",
+      "command": "python3",
       "args": [
         "-c",
-        "BIN=$(command -v awnix-apps 2>/dev/null || find \"${HOME}/.gemini/config/plugins\" -maxdepth 3 -path '*/bin/awnix-apps' -type f 2>/dev/null | head -n 1); exec python3 \"$BIN\" mcp-serve"
+        "import pathlib, shutil, subprocess, sys; p = shutil.which('awnix-apps') or next((str(x) for x in pathlib.Path.home().glob('.gemini/config/plugins/*/bin/awnix-apps')), ''); sys.exit(subprocess.call([sys.executable, p, 'mcp-serve']))"
       ]
     }
   }
