@@ -49,7 +49,7 @@ jobs:
           lines = [json.loads(l) for l in sys.stdin if l.strip()]
           assert lines[0]["result"]["serverInfo"]["name"] == "awnix-apps"
           tools = [t["name"] for t in lines[1]["result"]["tools"]]
-          assert len(tools) == 9, f"Expected 9 MCP tools, got {tools}"
+          assert len(tools) == 10, f"Expected 10 MCP tools, got {tools}"
           print("MCP stdio OK:", tools)
           '
 
