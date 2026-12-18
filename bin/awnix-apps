@@ -179,6 +179,22 @@ KNOWN_WEB_APPS: Dict[str, Dict[str, Any]] = {
         "summary": "Live streaming platform",
         "agent_bridges": ["awnix-agent-do web chips"],
     },
+    "sunshine": {
+        "name": "Sunshine",
+        "url": "https://127.0.0.1:47990",
+        "flatpak_id": "dev.lizardbyte.app.Sunshine",
+        "category": "AudioVideo;Network;RemoteAccess;",
+        "summary": "Self-hosted GPU-accelerated remote desktop & game stream host (AitherMesh-ready)",
+        "agent_bridges": ["sunshine-aithermesh (:47989/:47990)", "adk mesh stream"],
+    },
+    "moonlight": {
+        "name": "Moonlight",
+        "url": "",
+        "flatpak_id": "com.moonlight_stream.Moonlight",
+        "category": "AudioVideo;Network;RemoteAccess;",
+        "summary": "Low-latency remote desktop & game streaming client for Sunshine over AitherMesh",
+        "agent_bridges": ["sunshine-aithermesh (:47989/:47990)", "adk mesh stream"],
+    },
 }
 
 DEFAULT_POLICY: Dict[str, Any] = {
@@ -1225,15 +1241,281 @@ def install_app(
     return {"ok": True, "already_installed": False, **entry}
 
 
-def uninstall_app(app_id: str) -> Dict[str, Any]:
+def _dir_size_bytes(root: Path) -> int:
+    """Measure directory bytes without following symlinks."""
+    if root.is_symlink():
+        return 0
+    if root.is_file():
+        try:
+            return root.lstat().st_size
+        except OSError:
+            return 0
+    total = 0
+    stack = [root]
+    while stack:
+        cur = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                for entry in it:
+                    try:
+                        if entry.is_symlink():
+                            continue
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append(Path(entry.path))
+                        else:
+                            total += entry.stat(follow_symlinks=False).st_size
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return total
+
+
+def _move_to_trash(target: Path, trash_root: Optional[Path] = None) -> Path:
+    """Move target to FreeDesktop Trash (reversible) with a .trashinfo sidecar."""
+    if target.is_symlink():
+        raise ValueError(f"Refusing to trash symlink: {target}")
+    troot = trash_root or (Path(os.environ.get("XDG_DATA_HOME") or (HOME / ".local" / "share")) / "Trash")
+    files_dir = troot / "files"
+    info_dir = troot / "info"
+    files_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    info_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+
+    base_name = target.name
+    dest = files_dir / base_name
+    counter = 1
+    while dest.exists() or dest.is_symlink():
+        dest = files_dir / f"{base_name}.{counter}"
+        counter += 1
+
+    info_file = info_dir / f"{dest.name}.trashinfo"
+    del_date = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime())
+    encoded_path = urllib.parse.quote(str(target.resolve()), safe="/")
+    info_file.write_text(
+        f"[Trash Info]\nPath={encoded_path}\nDeletionDate={del_date}\n",
+        encoding="utf-8",
+    )
+    shutil.move(str(target), str(dest))
+    return dest
+
+
+def _list_all_installed_flatpak_ids() -> set:
+    """Return all installed Flatpak app IDs across both --user and --system scopes."""
+    ids = set()
+    for scope in ("--user", "--system"):
+        try:
+            proc = subprocess.run(
+                ["flatpak", "list", scope, "--app", "--columns=application"],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            if proc.returncode == 0:
+                for line in proc.stdout.splitlines():
+                    app_id = line.strip()
+                    if app_id:
+                        ids.add(app_id)
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+    return ids
+
+
+def _list_unused_flatpak_runtimes() -> List[str]:
+    """Dry-run `flatpak uninstall --user --unused` to identify unused runtimes."""
+    try:
+        proc = subprocess.run(
+            ["flatpak", "uninstall", "--user", "--unused", "--assumeno"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            stdin=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    combined = (proc.stdout or "") + "\n" + (proc.stderr or "")
+    runtimes: List[str] = []
+    for line in combined.splitlines():
+        m = re.match(r"^\s*\d+\.\s+(\S+)", line)
+        if m:
+            runtimes.append(m.group(1).strip())
+    return runtimes
+
+
+def find_orphans(
+    *,
+    var_app_dir: Optional[Path] = None,
+    icons_dir: Optional[Path] = None,
+    apps_dir: Optional[Path] = None,
+    installed_ids: Optional[set] = None,
+    include_runtimes: bool = True,
+) -> Dict[str, Any]:
+    """Scan for leftover Flatpak ~/.var/app/<id> dirs, orphan webapp icons, and unused runtimes."""
+    vdir = var_app_dir or (HOME / ".var" / "app")
+    idir = icons_dir or ICONS_DIR
+    adir = apps_dir or USER_APPS_DIR
+    installed = installed_ids if installed_ids is not None else _list_all_installed_flatpak_ids()
+    installed_lower = {i.lower() for i in installed}
+
+    flatpak_orphans: List[Dict[str, Any]] = []
+    if vdir.is_dir():
+        for child in sorted(vdir.iterdir()):
+            if child.is_symlink() or not child.is_dir():
+                continue
+            app_id = child.name
+            if app_id.lower() in installed_lower:
+                continue
+            size_b = _dir_size_bytes(child)
+            flatpak_orphans.append({
+                "kind": "flatpak_data",
+                "app_id": app_id,
+                "path": str(child),
+                "size_bytes": size_b,
+                "size_mb": round(size_b / (1024 * 1024), 2),
+                "reversible_mode": "trash",
+            })
+
+    active_webapp_slugs = set()
+    if adir.is_dir():
+        for dp in adir.glob("awnix-webapp-*.desktop"):
+            stem = dp.stem
+            active_webapp_slugs.add(stem)
+            if stem.startswith("awnix-webapp-"):
+                active_webapp_slugs.add(stem[len("awnix-webapp-") :])
+
+    icon_orphans: List[Dict[str, Any]] = []
+    if idir.is_dir():
+        for icon in sorted(idir.iterdir()):
+            if icon.is_symlink() or not icon.is_file():
+                continue
+            if icon.stem not in active_webapp_slugs:
+                size_b = _dir_size_bytes(icon)
+                icon_orphans.append({
+                    "kind": "webapp_icon",
+                    "slug": icon.stem,
+                    "path": str(icon),
+                    "size_bytes": size_b,
+                    "size_mb": round(size_b / (1024 * 1024), 2),
+                    "reversible_mode": "trash",
+                })
+
+    unused_runtimes = _list_unused_flatpak_runtimes() if include_runtimes else []
+    total_bytes = sum(x["size_bytes"] for x in flatpak_orphans) + sum(x["size_bytes"] for x in icon_orphans)
+    return {
+        "ok": True,
+        "flatpak_data_orphans": flatpak_orphans,
+        "webapp_icon_orphans": icon_orphans,
+        "unused_runtimes": unused_runtimes,
+        "orphan_count": len(flatpak_orphans) + len(icon_orphans),
+        "total_bytes": total_bytes,
+        "total_mb": round(total_bytes / (1024 * 1024), 2),
+    }
+
+
+def prune_orphans(
+    *,
+    yes: bool = False,
+    dry_run: bool = False,
+    permanent: bool = False,
+    unused_runtimes: bool = False,
+    var_app_dir: Optional[Path] = None,
+    icons_dir: Optional[Path] = None,
+    apps_dir: Optional[Path] = None,
+    installed_ids: Optional[set] = None,
+    trash_root: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Reclaim orphan Flatpak data dirs, orphan webapp icons, and optionally unused runtimes."""
+    report = find_orphans(
+        var_app_dir=var_app_dir,
+        icons_dir=icons_dir,
+        apps_dir=apps_dir,
+        installed_ids=installed_ids,
+        include_runtimes=unused_runtimes,
+    )
+    if dry_run or not yes:
+        return {
+            **report,
+            "dry_run": True,
+            "needs_confirmation": (not dry_run and not yes and (report["orphan_count"] > 0 or bool(report["unused_runtimes"]))),
+            "reclaimed_bytes": 0,
+            "removed": [],
+        }
+
+    removed: List[Dict[str, Any]] = []
+    errors: List[str] = []
+    reclaimed = 0
+
+    for item in report["flatpak_data_orphans"] + report["webapp_icon_orphans"]:
+        p = Path(item["path"])
+        if p.is_symlink() or not p.exists():
+            continue
+        try:
+            if permanent:
+                if p.is_dir():
+                    shutil.rmtree(p)
+                else:
+                    p.unlink()
+                mode = "permanent"
+                trash_dest = None
+            else:
+                trash_dest = str(_move_to_trash(p, trash_root=trash_root))
+                mode = "trash"
+            reclaimed += int(item["size_bytes"])
+            removed.append({**item, "action": mode, "trash_path": trash_dest})
+        except OSError as exc:
+            errors.append(f"{p}: {exc}")
+
+    runtimes_pruned = False
+    if unused_runtimes and report["unused_runtimes"]:
+        proc = subprocess.run(
+            ["flatpak", "uninstall", "--user", "--unused", "-y", "--noninteractive"],
+            capture_output=True,
+            text=True,
+            timeout=180,
+        )
+        runtimes_pruned = proc.returncode == 0
+        if not runtimes_pruned:
+            errors.append((proc.stderr or proc.stdout).strip()[:200])
+
+    receipt = {
+        "ok": len(errors) == 0,
+        "dry_run": False,
+        "mode": "permanent" if permanent else "trash",
+        "removed": removed,
+        "removed_count": len(removed),
+        "reclaimed_bytes": reclaimed,
+        "reclaimed_mb": round(reclaimed / (1024 * 1024), 2),
+        "runtimes_pruned": runtimes_pruned,
+        "errors": errors,
+    }
+    _audit("orphans_prune", {
+        "removed_count": len(removed),
+        "reclaimed_bytes": reclaimed,
+        "mode": receipt["mode"],
+        "runtimes_pruned": runtimes_pruned,
+        "errors": len(errors),
+    })
+    return receipt
+
+
+def uninstall_app(app_id: str, *, purge_data: bool = False, permanent: bool = False) -> Dict[str, Any]:
     if app_id.startswith("webapp:"):
         slug = app_id.split(":", 1)[1]
         dp = USER_APPS_DIR / f"awnix-webapp-{slug}.desktop"
         if dp.is_file():
             dp.unlink()
+        purged_icons: List[str] = []
+        if purge_data and ICONS_DIR.is_dir():
+            for pat in (f"{slug}.*", f"awnix-webapp-{slug}.*"):
+                for icon in ICONS_DIR.glob(pat):
+                    if icon.is_file() and not icon.is_symlink():
+                        if permanent:
+                            icon.unlink()
+                        else:
+                            _move_to_trash(icon)
+                        purged_icons.append(str(icon))
         _remove_recorded(app_id)
-        _audit("uninstall", {"mode": "webapp", "app_id": app_id, "status": "ok"})
-        return {"ok": True, "app_id": app_id, "mode": "webapp"}
+        _audit("uninstall", {"mode": "webapp", "app_id": app_id, "purge_data": purge_data, "status": "ok"})
+        return {"ok": True, "app_id": app_id, "mode": "webapp", "purged_icons": purged_icons}
 
     proc = subprocess.run(
         ["flatpak", "uninstall", "--user", "-y", "--noninteractive", app_id],
@@ -1243,9 +1525,22 @@ def uninstall_app(app_id: str) -> Dict[str, Any]:
     )
     if proc.returncode != 0:
         return {"ok": False, "app_id": app_id, "error": (proc.stderr or proc.stdout).strip()}
+
+    data_receipt: Dict[str, Any] = {"purged": False, "size_bytes": 0, "trash_path": None}
+    if purge_data:
+        var_dir = HOME / ".var" / "app" / app_id
+        if var_dir.is_dir() and not var_dir.is_symlink():
+            size_b = _dir_size_bytes(var_dir)
+            if permanent:
+                shutil.rmtree(var_dir)
+                data_receipt = {"purged": True, "mode": "permanent", "size_bytes": size_b, "trash_path": None}
+            else:
+                tpath = _move_to_trash(var_dir)
+                data_receipt = {"purged": True, "mode": "trash", "size_bytes": size_b, "trash_path": str(tpath)}
+
     _remove_recorded(app_id)
-    _audit("uninstall", {"mode": "flatpak", "app_id": app_id, "status": "ok"})
-    return {"ok": True, "app_id": app_id, "mode": "flatpak"}
+    _audit("uninstall", {"mode": "flatpak", "app_id": app_id, "purge_data": purge_data, "data": data_receipt, "status": "ok"})
+    return {"ok": True, "app_id": app_id, "mode": "flatpak", "data": data_receipt}
 
 
 def launch_app(target: str) -> Dict[str, Any]:
@@ -1470,6 +1765,64 @@ def wire_app(target: str) -> Dict[str, Any]:
             "config_path": str(BRIDGES_DIR / "discord-mcp.json"),
         }
 
+    # 3b. Sunshine / Moonlight AitherMesh remote desktop streaming bridge
+    if any(tok in hay for tok in ("sunshine", "moonlight", "dev.lizardbyte.app.sunshine", "com.moonlight_stream.moonlight")):
+        local_http_ok, local_http_detail = _probe_tcp_port("127.0.0.1", 47989, timeout=0.8)
+        local_ui_ok, local_ui_detail = _probe_tcp_port("127.0.0.1", 47990, timeout=0.8)
+        mesh_hosts: List[Dict[str, Any]] = []
+        if shutil.which("tailscale"):
+            try:
+                ts_proc = subprocess.run(
+                    ["tailscale", "status", "--json"],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                )
+                if ts_proc.returncode == 0 and ts_proc.stdout.strip():
+                    ts_doc = json.loads(ts_proc.stdout)
+                    for peer in (ts_doc.get("Peer") or {}).values():
+                        if not peer.get("Online"):
+                            continue
+                        ips = [ip for ip in (peer.get("TailscaleIPs") or []) if ":" not in ip]
+                        if not ips:
+                            continue
+                        ip = ips[0]
+                        ok_info, _ = _probe_tcp_port(ip, 47989, timeout=1.2)
+                        ok_ui, _ = _probe_tcp_port(ip, 47990, timeout=1.2)
+                        if ok_info or ok_ui:
+                            mesh_hosts.append({
+                                "hostname": peer.get("HostName") or ip,
+                                "ip": ip,
+                                "os": peer.get("OS") or "",
+                                "serverinfo_open": ok_info,
+                                "webui_open": ok_ui,
+                                "webui_url": f"https://{ip}:47990/",
+                            })
+            except Exception:
+                pass
+        probes["sunshine_aithermesh"] = {
+            "local_host_http": {"reachable": local_http_ok, "detail": local_http_detail},
+            "local_host_webui": {"reachable": local_ui_ok, "detail": local_ui_detail},
+            "mesh_hosts": mesh_hosts,
+            "moonlight_installed": is_flatpak_installed("com.moonlight_stream.Moonlight"),
+            "sunshine_installed": is_flatpak_installed("dev.lizardbyte.app.Sunshine"),
+        }
+        scaffolds.append(
+            _scaffold_bridge_file(
+                "sunshine-moonlight.json",
+                {
+                    "app_id": app_id,
+                    "bridge": "sunshine-aithermesh",
+                    "cli": "adk mesh stream",
+                    "ports": {"https": 47984, "http": 47989, "webui": 47990, "rtsp": 48010},
+                    "firewall_cidr": ["100.64.0.0/10", "LocalSubnet"],
+                    "discovered_hosts": mesh_hosts,
+                    "enabled": bool(local_http_ok or mesh_hosts),
+                    "notes": "Use `adk mesh stream status` and `adk mesh stream connect <peer>` to pair & stream over AitherMesh.",
+                },
+            )
+        )
+
     # 4. Generic scaffold for other known bridge-capable apps (Slack, Notion, Figma, Blender, etc.)
     if not scaffolds and known_bridges:
         slug = _slugify(known_key or name or app_id)
@@ -1603,11 +1956,27 @@ MCP_TOOLS = [
     },
     {
         "name": "apps_uninstall",
-        "description": "Uninstall a user-scoped Flatpak or AitherOS Web App and remove it from the manifest.",
+        "description": "Uninstall a user-scoped Flatpak or AitherOS Web App and remove it from the manifest. Optionally purge leftover ~/.var/app/<id> data to Trash.",
         "inputSchema": {
             "type": "object",
-            "properties": {"app_id": {"type": "string"}},
+            "properties": {
+                "app_id": {"type": "string"},
+                "purge_data": {"type": "boolean", "default": False},
+            },
             "required": ["app_id"],
+        },
+    },
+    {
+        "name": "apps_orphans",
+        "description": "Scan (or trash-prune with prune=true & yes=true) leftover ~/.var/app/<id> Flatpak data, orphan webapp icons, and unused Flatpak runtimes.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "prune": {"type": "boolean", "default": False},
+                "unused_runtimes": {"type": "boolean", "default": False},
+                "dry_run": {"type": "boolean", "default": True},
+                "yes": {"type": "boolean", "default": False},
+            },
         },
     },
     {
@@ -1667,7 +2036,15 @@ def _mcp_dispatch(name: str, args: Dict[str, Any]) -> Any:
             notify=True,
         )
     if name == "apps_uninstall":
-        return uninstall_app(str(args.get("app_id", "")))
+        return uninstall_app(str(args.get("app_id", "")), purge_data=bool(args.get("purge_data", False)))
+    if name == "apps_orphans":
+        if bool(args.get("prune", False)):
+            return prune_orphans(
+                yes=bool(args.get("yes", False)),
+                dry_run=bool(args.get("dry_run", True)),
+                unused_runtimes=bool(args.get("unused_runtimes", False)),
+            )
+        return find_orphans(include_runtimes=True)
     if name == "apps_launch":
         return launch_app(str(args.get("app", "")))
     if name == "apps_list":
@@ -1748,7 +2125,17 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     p_uninst = sub.add_parser("uninstall", help="Uninstall a Flatpak or Web App")
     p_uninst.add_argument("app_id")
+    p_uninst.add_argument("--purge-data", action="store_true", help="Also move leftover ~/.var/app/<id> data or webapp icons to Trash")
+    p_uninst.add_argument("--permanent", action="store_true", help="Permanently delete instead of moving to Trash (requires --purge-data)")
     p_uninst.add_argument("--json", action="store_true")
+
+    p_orph = sub.add_parser("orphans", help="List or prune orphaned Flatpak data dirs, webapp icons, and unused runtimes")
+    p_orph.add_argument("--prune", action="store_true", help="Move orphans to FreeDesktop Trash (requires --yes)")
+    p_orph.add_argument("--unused-runtimes", action="store_true", help="Also remove unused user Flatpak runtimes")
+    p_orph.add_argument("--dry-run", action="store_true")
+    p_orph.add_argument("--yes", action="store_true")
+    p_orph.add_argument("--permanent", action="store_true", help="Permanently delete instead of moving to Trash")
+    p_orph.add_argument("--json", action="store_true")
 
     p_launch = sub.add_parser("launch", help="Launch an installed app")
     p_launch.add_argument("app")
@@ -1822,8 +2209,33 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 0 if res.get("ok") else 1
 
     if args.cmd == "uninstall":
-        res = uninstall_app(args.app_id)
+        res = uninstall_app(args.app_id, purge_data=args.purge_data, permanent=args.permanent)
         print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0 if res.get("ok") else 1
+
+    if args.cmd == "orphans":
+        if args.prune:
+            res = prune_orphans(
+                yes=args.yes,
+                dry_run=args.dry_run,
+                permanent=args.permanent,
+                unused_runtimes=args.unused_runtimes,
+            )
+        else:
+            res = find_orphans(include_runtimes=True)
+        if args.json:
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+        else:
+            if args.prune:
+                print(
+                    f"Pruned {res.get('removed_count', 0)} orphan(s) ({res.get('reclaimed_mb', 0)} MB, mode={res.get('mode', 'dry-run')})"
+                )
+            else:
+                print(f"Orphans found: {res['orphan_count']} ({res['total_mb']} MB), unused runtimes: {len(res['unused_runtimes'])}")
+                for item in res["flatpak_data_orphans"] + res["webapp_icon_orphans"]:
+                    print(f"  [{item['kind']}] {item['size_mb']:>7.2f} MB  {item['path']}")
+                for rt in res["unused_runtimes"]:
+                    print(f"  [unused_runtime] {rt}")
         return 0 if res.get("ok") else 1
 
     if args.cmd == "launch":

@@ -47,7 +47,8 @@ needed directly.
 | Update apps | `apps_update` | `awnix-apps update [--json]` |
 | List installed | `apps_list` | `awnix-apps list` |
 | Launch app | `apps_launch` | `awnix-apps launch <app>` |
-| Uninstall app | `apps_uninstall` | `awnix-apps uninstall <app_id>` |
+| Uninstall app | `apps_uninstall` | `awnix-apps uninstall <app_id> [--purge-data] [--permanent]` |
+| Scan/prune orphans | `apps_orphans` | `awnix-apps orphans [--prune --yes --unused-runtimes --dry-run --json]` |
 | Fleet manifest sync | `apps_sync` | `awnix-apps sync [--dry-run]` |
 
 ## Step-by-Step Workflows

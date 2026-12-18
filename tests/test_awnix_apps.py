@@ -20,7 +20,7 @@ def _load_mod():
     return mod
 
 
-def test_mcp_stdio_lists_all_9_tools():
+def test_mcp_stdio_lists_all_10_tools():
     req = (
         '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}\n'
         '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}\n'
@@ -46,6 +46,7 @@ def test_mcp_stdio_lists_all_9_tools():
         "apps_sync",
         "apps_update",
         "apps_wire",
+        "apps_orphans",
     }
 
 
@@ -78,3 +79,70 @@ def test_manifest_sync_dry_run(tmp_path, monkeypatch):
     res = mod.sync_manifest(dry_run=True)
     assert res["ok"] is True
     assert res["actions"][0]["action"] == "would_install"
+
+
+def test_orphans_and_trash_prune(tmp_path, monkeypatch):
+    mod = _load_mod()
+    fake_home = tmp_path / "home"
+    fp_data = fake_home / ".var" / "app" / "org.stale.OrphanApp"
+    fp_data.mkdir(parents=True)
+    (fp_data / "cache.dat").write_bytes(b"123456")
+    icon_dir = fake_home / ".local" / "share" / "icons" / "awnix-apps"
+    icon_dir.mkdir(parents=True)
+    stale_icon = icon_dir / "awnix-webapp-stale.png"
+    stale_icon.write_bytes(b"PNG")
+    # Symlink trap must be refused, never followed
+    victim = tmp_path / "victim.txt"
+    victim.write_text("keep", encoding="utf-8")
+    link_icon = icon_dir / "awnix-webapp-link.png"
+    link_icon.symlink_to(victim)
+    apps_dir = fake_home / ".local" / "share" / "applications"
+    trash_root = fake_home / ".local" / "share" / "Trash"
+
+    monkeypatch.setattr(mod, "HOME", fake_home)
+    monkeypatch.setattr(mod, "ICONS_DIR", icon_dir)
+    monkeypatch.setattr(mod, "USER_APPS_DIR", apps_dir)
+    monkeypatch.setattr(mod, "_list_all_installed_flatpak_ids", lambda: set())
+    monkeypatch.setenv("XDG_DATA_HOME", str(fake_home / ".local" / "share"))
+
+    scan = mod.find_orphans(
+        var_app_dir=fake_home / ".var" / "app",
+        icons_dir=icon_dir,
+        apps_dir=apps_dir,
+        installed_ids=set(),
+        include_runtimes=False,
+    )
+    assert scan["ok"] is True
+    assert scan["orphan_count"] == 2
+    assert any(o["app_id"] == "org.stale.OrphanApp" for o in scan["flatpak_data_orphans"])
+    assert any("awnix-webapp-stale.png" in o["path"] for o in scan["webapp_icon_orphans"])
+    assert not any("awnix-webapp-link.png" in o["path"] for o in scan["webapp_icon_orphans"])
+
+    dry = mod.prune_orphans(
+        dry_run=True,
+        yes=False,
+        var_app_dir=fake_home / ".var" / "app",
+        icons_dir=icon_dir,
+        apps_dir=apps_dir,
+        installed_ids=set(),
+        trash_root=trash_root,
+    )
+    assert dry["ok"] is True
+    assert fp_data.exists() and stale_icon.exists()
+
+    pruned = mod.prune_orphans(
+        dry_run=False,
+        yes=True,
+        permanent=False,
+        var_app_dir=fake_home / ".var" / "app",
+        icons_dir=icon_dir,
+        apps_dir=apps_dir,
+        installed_ids=set(),
+        trash_root=trash_root,
+    )
+    assert pruned["ok"] is True
+    assert len(pruned["removed"]) == 2
+    assert not fp_data.exists()
+    assert not stale_icon.exists()
+    assert victim.exists()
+    assert list((trash_root / "info").glob("*.trashinfo"))
