@@ -195,6 +195,38 @@ KNOWN_WEB_APPS: Dict[str, Dict[str, Any]] = {
         "summary": "Low-latency remote desktop & game streaming client for Sunshine over AitherMesh",
         "agent_bridges": ["sunshine-aithermesh (:47989/:47990)", "awnix-remote connect", "awbeam toolpack"],
     },
+    "bead-space": {
+        "name": "BeadSpace",
+        "url": "https://app.aitherium.com/?app=bead-space",
+        "flatpak_id": "",
+        "category": "Development;Utility;Network;",
+        "summary": "Interactive agent work-universe graph showing constellations, beads, and A2A delegation links",
+        "agent_bridges": [
+            "beadspace-api (https://api.aitherium.com/api/beadspace/graph)",
+            "bead-space toolpack",
+            "aither://beadspace",
+        ],
+    },
+    "persona": {
+        "name": "Persona (Avatars & Fairies)",
+        "url": "http://127.0.0.1:47931/health",
+        "flatpak_id": "",
+        "category": "AudioVideo;Utility;Graphics;",
+        "summary": "Desktop VRM avatar and fairy swarm companion bridge served by awdesk (:47931)",
+        "agent_bridges": [
+            "persona-bridge (http://127.0.0.1:47931)",
+            "persona toolpack",
+            "aither://persona",
+        ],
+    },
+}
+
+KNOWN_APP_ALIASES: Dict[str, str] = {
+    "beadspace": "bead-space",
+    "avatar": "persona",
+    "avatars": "persona",
+    "fairy": "persona",
+    "fairies": "persona",
 }
 
 MOONLIGHT_FLATPAK_ID = "com.moonlight_stream.Moonlight"
@@ -1744,6 +1776,25 @@ def _probe_tcp_port(host: str, port: int, timeout: float = 1.0) -> Tuple[bool, s
         return False, str(exc)
 
 
+def _probe_http_json(url: str, timeout: float = 1.5) -> Tuple[bool, int, Any, str]:
+    try:
+        req = urllib.request.Request(
+            url,
+            headers={"Accept": "application/json", "User-Agent": "AitherOS-awnix-apps/1.0"},
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            try:
+                body = json.loads(raw) if raw.strip() else {}
+            except ValueError:
+                body = {"raw": raw[:300]}
+            return 200 <= int(resp.status) < 300, int(resp.status), body, "ok"
+    except urllib.error.HTTPError as exc:
+        return False, int(exc.code), None, f"HTTP {exc.code}"
+    except Exception as exc:
+        return False, 0, None, str(exc)
+
+
 def _scaffold_bridge_file(filename: str, template: Dict[str, Any]) -> Dict[str, Any]:
     _ensure_dirs()
     path = BRIDGES_DIR / filename
@@ -1763,8 +1814,14 @@ def wire_app(target: str) -> Dict[str, Any]:
     known_key = ""
     known_meta: Dict[str, Any] = {}
 
+    alias_target = KNOWN_APP_ALIASES.get(tl, tl)
     for k, meta in KNOWN_WEB_APPS.items():
-        if tl == k or tl == meta.get("flatpak_id", "").lower() or tl == f"webapp:{_slugify(meta['name'])}":
+        if (
+            tl == k
+            or alias_target == k
+            or tl == meta.get("flatpak_id", "").lower()
+            or tl == f"webapp:{_slugify(meta['name'])}"
+        ):
             known_key = k
             known_meta = meta
             app_id = meta.get("flatpak_id") or f"webapp:{_slugify(meta['name'])}"
@@ -1909,6 +1966,110 @@ def wire_app(target: str) -> Dict[str, Any]:
                 _save_json_atomic(bpath, existing_cfg)
                 bridge_res["status"] = "migrated"
         scaffolds.append(bridge_res)
+
+    # 3c. Persona (Avatars & Fairies) :47931 loopback bridge
+    if any(tok in hay for tok in ("persona", "avatar", "avatars", "fairy", "fairies", "47931")):
+        persona_base = (
+            os.environ.get("AITHER_PERSONA_URL")
+            or os.environ.get("AWDESK_URL")
+            or "http://127.0.0.1:47931"
+        ).strip().rstrip("/")
+        parsed_p = urllib.parse.urlparse(persona_base)
+        p_host = parsed_p.hostname or "127.0.0.1"
+        p_port = parsed_p.port or (443 if parsed_p.scheme == "https" else 47931)
+        tcp_ok, tcp_detail = _probe_tcp_port(p_host, p_port, timeout=0.8)
+        health_url = f"{persona_base}/health"
+        health_ok, health_status, health_doc, health_detail = (
+            _probe_http_json(health_url, timeout=1.5)
+            if tcp_ok
+            else (False, 0, None, tcp_detail)
+        )
+        persona_pack_installed = (AITHER_DIR / "packs" / "persona" / ".toolpack.yaml").is_file()
+        stage_info = health_doc.get("stage") if isinstance(health_doc, dict) else None
+        probes["persona_bridge"] = {
+            "endpoint": persona_base,
+            "health_url": health_url,
+            "tcp_reachable": tcp_ok,
+            "tcp_detail": tcp_detail,
+            "reachable": bool(health_ok),
+            "http_status": health_status,
+            "detail": health_detail,
+            "last_state": health_doc.get("lastState") if isinstance(health_doc, dict) else None,
+            "avatar": health_doc.get("avatar") if isinstance(health_doc, dict) else None,
+            "stage_room": bool(stage_info.get("room")) if isinstance(stage_info, dict) else False,
+            "toolpack": "persona",
+            "toolpack_installed": persona_pack_installed,
+            "mobile_deep_link": "aither://persona",
+            "desktop_extension": "persona",
+        }
+        scaffolds.append(
+            _scaffold_bridge_file(
+                "persona-avatar.json",
+                {
+                    "app_id": app_id,
+                    "bridge": "persona-bridge",
+                    "endpoint": persona_base,
+                    "port": p_port,
+                    "toolpack": "persona",
+                    "desktop_extension": "persona",
+                    "mobile_deep_link": "aither://persona",
+                    "enabled": bool(health_ok),
+                    "notes": (
+                        "Use the `persona` toolpack (`persona_status`, `persona_animate`, "
+                        "`persona_set_character`, `persona_speak_state`) against awdesk :47931."
+                    ),
+                },
+            )
+        )
+
+    # 3d. BeadSpace work-universe API & desktop extension bridge
+    if any(tok in hay for tok in ("bead-space", "beadspace")):
+        bead_api = (
+            os.environ.get("AITHER_BEADSPACE_URL") or "https://api.aitherium.com"
+        ).strip().rstrip("/")
+        bead_web = (
+            os.environ.get("AITHER_BEADSPACE_WEB_URL")
+            or "https://app.aitherium.com/?app=bead-space"
+        ).strip()
+        graph_url = f"{bead_api}/api/beadspace/graph?view=public&max_nodes=5"
+        graph_ok, graph_status, graph_doc, graph_detail = _probe_http_json(graph_url, timeout=2.0)
+        desk_ok, desk_detail = _probe_tcp_port("127.0.0.1", 47931, timeout=0.6)
+        bead_pack_installed = (AITHER_DIR / "packs" / "bead-space" / ".toolpack.yaml").is_file()
+        graph_meta = graph_doc.get("meta") if isinstance(graph_doc, dict) else None
+        probes["bead_space"] = {
+            "api_url": bead_api,
+            "graph_url": graph_url,
+            "web_url": bead_web,
+            "reachable": bool(graph_ok),
+            "http_status": graph_status,
+            "detail": graph_detail,
+            "total_beads": graph_meta.get("total_beads") if isinstance(graph_meta, dict) else None,
+            "desk_bridge_reachable": desk_ok,
+            "desk_bridge_detail": desk_detail,
+            "toolpack": "bead-space",
+            "toolpack_installed": bead_pack_installed,
+            "mobile_deep_link": "aither://beadspace",
+            "desktop_extension": "bead-space",
+        }
+        scaffolds.append(
+            _scaffold_bridge_file(
+                "bead-space.json",
+                {
+                    "app_id": app_id,
+                    "bridge": "beadspace-api",
+                    "api_url": bead_api,
+                    "web_url": bead_web,
+                    "toolpack": "bead-space",
+                    "desktop_extension": "bead-space",
+                    "mobile_deep_link": "aither://beadspace",
+                    "enabled": bool(graph_ok),
+                    "notes": (
+                        "Use the `bead-space` toolpack (`bead_graph`, `bead_list`, `bead_add`, "
+                        "`bead_update`, `bead_link`) to inspect and update your agent work universe."
+                    ),
+                },
+            )
+        )
 
     # 4. Generic scaffold for other known bridge-capable apps (Slack, Notion, Figma, Blender, etc.)
     if not scaffolds and known_bridges:
