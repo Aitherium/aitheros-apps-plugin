@@ -253,3 +253,113 @@ def test_moonlight_install_and_wire_apply_xwayland_override(tmp_path, monkeypatc
         "SDL_VIDEODRIVER=x11\n"
         "QT_QPA_PLATFORM=xcb\n"
     )
+
+
+def test_beadspace_and_persona_catalog_and_search(tmp_path, monkeypatch):
+    mod = _load_mod()
+    monkeypatch.setattr(mod, "USER_APPS_DIR", tmp_path / "apps")
+
+    assert "bead-space" in mod.KNOWN_WEB_APPS
+    assert "persona" in mod.KNOWN_WEB_APPS
+    assert "bead-space toolpack" in mod.KNOWN_WEB_APPS["bead-space"]["agent_bridges"]
+    assert "aither://beadspace" in mod.KNOWN_WEB_APPS["bead-space"]["agent_bridges"]
+    assert "persona-bridge (http://127.0.0.1:47931)" in mod.KNOWN_WEB_APPS["persona"]["agent_bridges"]
+    assert "persona toolpack" in mod.KNOWN_WEB_APPS["persona"]["agent_bridges"]
+    assert "aither://persona" in mod.KNOWN_WEB_APPS["persona"]["agent_bridges"]
+
+    bs = mod.search_apps("beadspace", source="web")
+    assert any(item["name"] == "BeadSpace" for item in bs["web"])
+
+    fa = mod.search_apps("fairies", source="web")
+    assert any("Persona" in item["name"] for item in fa["web"])
+
+    av = mod.search_apps("persona", source="web")
+    assert any(item["url"] == "http://127.0.0.1:47931/health" for item in av["web"])
+
+
+def test_wire_persona_and_beadspace_probes_and_scaffolds(tmp_path, monkeypatch):
+    mod = _load_mod()
+    fake_home = tmp_path / "home"
+    aither_dir = fake_home / ".aither"
+    bridges_dir = aither_dir / "bridges"
+    (aither_dir / "packs" / "persona").mkdir(parents=True)
+    (aither_dir / "packs" / "persona" / ".toolpack.yaml").write_text("id: persona\n", encoding="utf-8")
+    (aither_dir / "packs" / "bead-space").mkdir(parents=True)
+    (aither_dir / "packs" / "bead-space" / ".toolpack.yaml").write_text("id: bead-space\n", encoding="utf-8")
+
+    monkeypatch.setattr(mod, "HOME", fake_home)
+    monkeypatch.setattr(mod, "AITHER_DIR", aither_dir)
+    monkeypatch.setattr(mod, "CACHE_DIR", fake_home / ".cache" / "awnix-apps")
+    monkeypatch.setattr(mod, "USER_APPS_DIR", fake_home / ".local" / "share" / "applications")
+    monkeypatch.setattr(mod, "ICONS_DIR", fake_home / ".local" / "share" / "icons" / "awnix-apps")
+    monkeypatch.setattr(mod, "BRIDGES_DIR", bridges_dir)
+    monkeypatch.setattr(mod, "REGISTRY_FILE", aither_dir / "apps-registry.json")
+    monkeypatch.setattr(mod, "MANIFEST_FILE", aither_dir / "apps-manifest.json")
+    monkeypatch.setattr(mod, "AUDIT_FILE", aither_dir / "apps-audit.jsonl")
+    monkeypatch.delenv("AITHER_PERSONA_URL", raising=False)
+    monkeypatch.delenv("AWDESK_URL", raising=False)
+    monkeypatch.delenv("AITHER_BEADSPACE_URL", raising=False)
+
+    monkeypatch.setattr(
+        mod,
+        "_probe_tcp_port",
+        lambda host, port, timeout=1.0: (port == 47931, f"tcp://{host}:{port} reachable"),
+    )
+
+    def _fake_http(url: str, timeout: float = 1.5):
+        if url == "http://127.0.0.1:47931/health":
+            return (
+                True,
+                200,
+                {
+                    "ok": True,
+                    "lastState": {"phase": "active", "activity": "listening", "microphoneMuted": False, "outputMuted": False},
+                    "avatar": {"x": 1500, "y": 700, "width": 320, "height": 480},
+                    "stage": {"room": True, "onStage": ["aither"]},
+                },
+                "ok",
+            )
+        if "/api/beadspace/graph" in url:
+            return True, 200, {"nodes": [], "links": [], "meta": {"total_beads": 7}}, "ok"
+        return False, 404, None, "HTTP 404"
+
+    monkeypatch.setattr(mod, "_probe_http_json", _fake_http)
+
+    # 1. Persona (via alias "fairies")
+    p_res = mod.wire_app("fairies")
+    assert p_res["ok"] is True
+    assert p_res["name"] == "Persona (Avatars & Fairies)"
+    pb = p_res["probes"]["persona_bridge"]
+    assert pb["endpoint"] == "http://127.0.0.1:47931"
+    assert pb["tcp_reachable"] is True
+    assert pb["reachable"] is True
+    assert pb["stage_room"] is True
+    assert pb["toolpack"] == "persona"
+    assert pb["toolpack_installed"] is True
+    assert pb["mobile_deep_link"] == "aither://persona"
+    p_cfg = json.loads((bridges_dir / "persona-avatar.json").read_text(encoding="utf-8"))
+    assert p_cfg["port"] == 47931
+    assert p_cfg["enabled"] is True
+    assert p_cfg["toolpack"] == "persona"
+
+    # 2. BeadSpace (via alias "beadspace")
+    b_res = mod.wire_app("beadspace")
+    assert b_res["ok"] is True
+    assert b_res["name"] == "BeadSpace"
+    bb = b_res["probes"]["bead_space"]
+    assert bb["reachable"] is True
+    assert bb["total_beads"] == 7
+    assert bb["desk_bridge_reachable"] is True
+    assert bb["toolpack"] == "bead-space"
+    assert bb["toolpack_installed"] is True
+    assert bb["mobile_deep_link"] == "aither://beadspace"
+    b_cfg = json.loads((bridges_dir / "bead-space.json").read_text(encoding="utf-8"))
+    assert b_cfg["enabled"] is True
+    assert b_cfg["toolpack"] == "bead-space"
+
+    # 3. Offline Persona probe degrades gracefully without crashing
+    monkeypatch.setattr(mod, "_probe_tcp_port", lambda host, port, timeout=1.0: (False, "connection refused"))
+    p_off = mod.wire_app("persona")
+    assert p_off["ok"] is True
+    assert p_off["probes"]["persona_bridge"]["reachable"] is False
+    assert p_off["probes"]["persona_bridge"]["tcp_reachable"] is False
