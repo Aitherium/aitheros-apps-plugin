@@ -146,3 +146,110 @@ def test_orphans_and_trash_prune(tmp_path, monkeypatch):
     assert not stale_icon.exists()
     assert victim.exists()
     assert list((trash_root / "info").glob("*.trashinfo"))
+
+
+def test_sunshine_moonlight_bridges_use_awnix_remote_and_awbeam():
+    raw = BIN.read_text(encoding="utf-8")
+    assert "adk mesh stream" not in raw
+
+    mod = _load_mod()
+    for key in ("sunshine", "moonlight"):
+        bridges = mod.KNOWN_WEB_APPS[key]["agent_bridges"]
+        assert "awnix-remote connect" in bridges
+        assert "awbeam toolpack" in bridges
+
+
+def test_moonlight_install_and_wire_apply_xwayland_override(tmp_path, monkeypatch):
+    mod = _load_mod()
+    fake_home = tmp_path / "home"
+    aither_dir = fake_home / ".aither"
+    bridges_dir = aither_dir / "bridges"
+    bridges_dir.mkdir(parents=True)
+
+    # Seed a legacy stale bridge config to verify automatic migration
+    legacy_bridge = bridges_dir / "sunshine-moonlight.json"
+    legacy_bridge.write_text(
+        json.dumps(
+            {
+                "app_id": "com.moonlight_stream.Moonlight",
+                "bridge": "sunshine-aithermesh",
+                "cli": "adk mesh stream",
+                "notes": "Use `adk mesh stream status` and `adk mesh stream connect <peer>` to pair & stream over AitherMesh.",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Seed an override file with an extra user key to prove merge preserves it
+    override_file = fake_home / ".local" / "share" / "flatpak" / "overrides" / "com.moonlight_stream.Moonlight"
+    override_file.parent.mkdir(parents=True)
+    override_file.write_text("[Context]\nsockets=wayland;pulseaudio;\n\n[Environment]\nCUSTOM_FLAG=1\n", encoding="utf-8")
+
+    monkeypatch.setattr(mod, "HOME", fake_home)
+    monkeypatch.setattr(mod, "AITHER_DIR", aither_dir)
+    monkeypatch.setattr(mod, "CACHE_DIR", fake_home / ".cache" / "awnix-apps")
+    monkeypatch.setattr(mod, "USER_APPS_DIR", fake_home / ".local" / "share" / "applications")
+    monkeypatch.setattr(mod, "ICONS_DIR", fake_home / ".local" / "share" / "icons" / "awnix-apps")
+    monkeypatch.setattr(mod, "BRIDGES_DIR", bridges_dir)
+    monkeypatch.setattr(mod, "REGISTRY_FILE", aither_dir / "apps-registry.json")
+    monkeypatch.setattr(mod, "MANIFEST_FILE", aither_dir / "apps-manifest.json")
+    monkeypatch.setattr(mod, "AUDIT_FILE", aither_dir / "apps-audit.jsonl")
+    monkeypatch.setattr(mod, "is_flatpak_installed", lambda app_id: app_id == "com.moonlight_stream.Moonlight")
+    monkeypatch.setattr(mod, "_probe_tcp_port", lambda host, port, timeout=1.0: (False, "closed"))
+    monkeypatch.setattr(mod.shutil, "which", lambda cmd: None)
+
+    wire_res = mod.wire_app("moonlight")
+    assert wire_res["ok"] is True
+    ov = wire_res["probes"]["sunshine_aithermesh"]["moonlight_xwayland_override"]
+    assert ov["ok"] is True and ov["status"] == "updated"
+
+    ov_text = override_file.read_text(encoding="utf-8")
+    assert "[Context]" in ov_text
+    assert "sockets=!wayland;pulseaudio;x11;" in ov_text
+    assert "SDL_VIDEODRIVER=x11" in ov_text
+    assert "QT_QPA_PLATFORM=xcb" in ov_text
+    assert "CUSTOM_FLAG=1" in ov_text
+
+    migrated = json.loads(legacy_bridge.read_text(encoding="utf-8"))
+    assert migrated["cli"] == "awnix-remote connect"
+    assert migrated["toolpack"] == "awbeam"
+    assert "adk mesh stream" not in migrated["notes"]
+
+    # Fresh install path on clean HOME creates the exact override file
+    clean_home = tmp_path / "clean_home"
+    clean_aither = clean_home / ".aither"
+    monkeypatch.setattr(mod, "HOME", clean_home)
+    monkeypatch.setattr(mod, "AITHER_DIR", clean_aither)
+    monkeypatch.setattr(mod, "REGISTRY_FILE", clean_aither / "apps-registry.json")
+    monkeypatch.setattr(mod, "MANIFEST_FILE", clean_aither / "apps-manifest.json")
+    monkeypatch.setattr(mod, "AUDIT_FILE", clean_aither / "apps-audit.jsonl")
+    monkeypatch.setattr(mod, "_ensure_flathub_user_remote", lambda: (True, ""))
+    monkeypatch.setattr(
+        mod,
+        "inspect_app",
+        lambda _t: {
+            "app_id": "com.moonlight_stream.Moonlight",
+            "name": "Moonlight",
+            "installed": False,
+            "verified": True,
+            "agent_bridges": mod.KNOWN_WEB_APPS["moonlight"]["agent_bridges"],
+            "governance": {"allowed": True, "auto_approve": True, "risk_level": "low"},
+        },
+    )
+    monkeypatch.setattr(
+        mod.subprocess,
+        "run",
+        lambda *a, **kw: subprocess.CompletedProcess(a[0], 0, stdout="ok", stderr=""),
+    )
+
+    inst_res = mod.install_app("moonlight", yes=True)
+    assert inst_res["ok"] is True
+    assert inst_res["xwayland_override"]["status"] == "created"
+    clean_ov = clean_home / ".local" / "share" / "flatpak" / "overrides" / "com.moonlight_stream.Moonlight"
+    assert clean_ov.read_text(encoding="utf-8") == (
+        "[Context]\n"
+        "sockets=!wayland;x11;\n\n"
+        "[Environment]\n"
+        "SDL_VIDEODRIVER=x11\n"
+        "QT_QPA_PLATFORM=xcb\n"
+    )

@@ -185,7 +185,7 @@ KNOWN_WEB_APPS: Dict[str, Dict[str, Any]] = {
         "flatpak_id": "dev.lizardbyte.app.Sunshine",
         "category": "AudioVideo;Network;RemoteAccess;",
         "summary": "Self-hosted GPU-accelerated remote desktop & game stream host (AitherMesh-ready)",
-        "agent_bridges": ["sunshine-aithermesh (:47989/:47990)", "adk mesh stream"],
+        "agent_bridges": ["sunshine-aithermesh (:47989/:47990)", "awnix-remote connect", "awbeam toolpack"],
     },
     "moonlight": {
         "name": "Moonlight",
@@ -193,9 +193,11 @@ KNOWN_WEB_APPS: Dict[str, Dict[str, Any]] = {
         "flatpak_id": "com.moonlight_stream.Moonlight",
         "category": "AudioVideo;Network;RemoteAccess;",
         "summary": "Low-latency remote desktop & game streaming client for Sunshine over AitherMesh",
-        "agent_bridges": ["sunshine-aithermesh (:47989/:47990)", "adk mesh stream"],
+        "agent_bridges": ["sunshine-aithermesh (:47989/:47990)", "awnix-remote connect", "awbeam toolpack"],
     },
 }
+
+MOONLIGHT_FLATPAK_ID = "com.moonlight_stream.Moonlight"
 
 DEFAULT_POLICY: Dict[str, Any] = {
     "allow_verified_flathub": True,
@@ -1113,6 +1115,53 @@ def install_webapp(
     return {"ok": True, **entry}
 
 
+def _ensure_moonlight_xwayland_override(overrides_dir: Optional[Path] = None) -> Dict[str, Any]:
+    """Ensure Moonlight Flatpak runs under XWayland so pointer/display scale work reliably."""
+    odir = overrides_dir or (HOME / ".local" / "share" / "flatpak" / "overrides")
+    path = odir / MOONLIGHT_FLATPAK_ID
+    cfg = configparser.ConfigParser(interpolation=None)
+    cfg.optionxform = str  # preserve case for SDL_VIDEODRIVER / QT_QPA_PLATFORM
+    existed = path.is_file()
+    prior_text = ""
+    if existed:
+        try:
+            prior_text = path.read_text(encoding="utf-8")
+            cfg.read_string(prior_text)
+        except (OSError, configparser.Error):
+            cfg = configparser.ConfigParser(interpolation=None)
+            cfg.optionxform = str
+
+    if not cfg.has_section("Context"):
+        cfg.add_section("Context")
+    raw_sockets = cfg.get("Context", "sockets", fallback="")
+    tokens = [tok.strip() for tok in raw_sockets.split(";") if tok.strip() and tok.strip() != "wayland"]
+    if "!wayland" not in tokens:
+        tokens.insert(0, "!wayland")
+    if "x11" not in tokens:
+        tokens.append("x11")
+    cfg.set("Context", "sockets", ";".join(tokens) + ";")
+
+    if not cfg.has_section("Environment"):
+        cfg.add_section("Environment")
+    cfg.set("Environment", "SDL_VIDEODRIVER", "x11")
+    cfg.set("Environment", "QT_QPA_PLATFORM", "xcb")
+
+    import io as _io
+
+    buf = _io.StringIO()
+    cfg.write(buf, space_around_delimiters=False)
+    new_text = buf.getvalue().rstrip("\n") + "\n"
+
+    if existed and prior_text == new_text:
+        return {"ok": True, "path": str(path), "status": "existing"}
+
+    odir.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(new_text, encoding="utf-8")
+    os.replace(tmp, path)
+    return {"ok": True, "path": str(path), "status": "updated" if existed else "created"}
+
+
 def install_app(
     target: str,
     *,
@@ -1191,6 +1240,11 @@ def install_app(
         return {"ok": False, "app_id": app_id, "error": f"Failed to configure Flathub remote: {err_remote}"}
 
     if info.get("installed"):
+        xwayland_ov = (
+            _ensure_moonlight_xwayland_override()
+            if app_id.lower() == MOONLIGHT_FLATPAK_ID.lower()
+            else None
+        )
         pin_res = pin_to_hotbar(app_id, name, f"flatpak run {app_id}", match=name.lower(), notify=notify) if pin else None
         entry: Dict[str, Any] = {
             "app_id": app_id,
@@ -1202,6 +1256,8 @@ def install_app(
         }
         if pin_res:
             entry["hotbar_pin"] = pin_res
+        if xwayland_ov:
+            entry["xwayland_override"] = xwayland_ov
         _record_installed(entry)
         if notify:
             _notify(f"{name} Already Installed", f"{app_id} is ready to launch.")
@@ -1221,6 +1277,11 @@ def install_app(
             _notify(f"Install Failed: {name}", err[:140])
         return {"ok": False, "app_id": app_id, "error": err}
 
+    xwayland_ov = (
+        _ensure_moonlight_xwayland_override()
+        if app_id.lower() == MOONLIGHT_FLATPAK_ID.lower()
+        else None
+    )
     pin_res = pin_to_hotbar(app_id, name, f"flatpak run {app_id}", match=name.lower(), notify=notify) if pin else None
     entry = {
         "app_id": app_id,
@@ -1232,6 +1293,8 @@ def install_app(
     }
     if pin_res:
         entry["hotbar_pin"] = pin_res
+    if xwayland_ov:
+        entry["xwayland_override"] = xwayland_ov
     _record_installed(entry)
     _audit("install", {"mode": "flatpak", "app_id": app_id, "name": name, "verified": info.get("verified", False), "pinned": entry["pinned"], "status": "ok"})
     if notify:
@@ -1800,28 +1863,52 @@ def wire_app(target: str) -> Dict[str, Any]:
                             })
             except Exception:
                 pass
+        moonlight_installed = is_flatpak_installed(MOONLIGHT_FLATPAK_ID)
+        sunshine_installed = is_flatpak_installed("dev.lizardbyte.app.Sunshine")
+        moonlight_xwayland_ov: Optional[Dict[str, Any]] = None
+        if any(tok in hay for tok in ("moonlight", "com.moonlight_stream.moonlight")) or moonlight_installed:
+            moonlight_xwayland_ov = _ensure_moonlight_xwayland_override()
+            scaffolds.append({"path": moonlight_xwayland_ov["path"], "status": moonlight_xwayland_ov["status"]})
+
         probes["sunshine_aithermesh"] = {
             "local_host_http": {"reachable": local_http_ok, "detail": local_http_detail},
             "local_host_webui": {"reachable": local_ui_ok, "detail": local_ui_detail},
             "mesh_hosts": mesh_hosts,
-            "moonlight_installed": is_flatpak_installed("com.moonlight_stream.Moonlight"),
-            "sunshine_installed": is_flatpak_installed("dev.lizardbyte.app.Sunshine"),
+            "moonlight_installed": moonlight_installed,
+            "sunshine_installed": sunshine_installed,
+            "moonlight_xwayland_override": moonlight_xwayland_ov,
         }
-        scaffolds.append(
-            _scaffold_bridge_file(
-                "sunshine-moonlight.json",
-                {
-                    "app_id": app_id,
-                    "bridge": "sunshine-aithermesh",
-                    "cli": "adk mesh stream",
-                    "ports": {"https": 47984, "http": 47989, "webui": 47990, "rtsp": 48010},
-                    "firewall_cidr": ["100.64.0.0/10", "LocalSubnet"],
-                    "discovered_hosts": mesh_hosts,
-                    "enabled": bool(local_http_ok or mesh_hosts),
-                    "notes": "Use `adk mesh stream status` and `adk mesh stream connect <peer>` to pair & stream over AitherMesh.",
-                },
-            )
+        bridge_notes = (
+            "Use `awnix-remote hosts`, `awnix-remote connect <peer>`, and the `awbeam` toolpack "
+            "(`awbeam_hosts`, `awbeam_host_health`, `awbeam_connect_info`) to pair & stream over AitherMesh."
         )
+        bridge_res = _scaffold_bridge_file(
+            "sunshine-moonlight.json",
+            {
+                "app_id": app_id,
+                "bridge": "sunshine-aithermesh",
+                "cli": "awnix-remote connect",
+                "toolpack": "awbeam",
+                "ports": {"https": 47984, "http": 47989, "webui": 47990, "rtsp": 48010},
+                "firewall_cidr": ["100.64.0.0/10", "LocalSubnet"],
+                "discovered_hosts": mesh_hosts,
+                "enabled": bool(local_http_ok or mesh_hosts),
+                "notes": bridge_notes,
+            },
+        )
+        if bridge_res["status"] == "existing":
+            bpath = Path(bridge_res["path"])
+            existing_cfg = _load_json(bpath, {})
+            if isinstance(existing_cfg, dict) and (
+                str(existing_cfg.get("cli") or "").startswith("adk mesh ")
+                or "adk mesh " in str(existing_cfg.get("notes") or "")
+            ):
+                existing_cfg["cli"] = "awnix-remote connect"
+                existing_cfg["toolpack"] = "awbeam"
+                existing_cfg["notes"] = bridge_notes
+                _save_json_atomic(bpath, existing_cfg)
+                bridge_res["status"] = "migrated"
+        scaffolds.append(bridge_res)
 
     # 4. Generic scaffold for other known bridge-capable apps (Slack, Notion, Figma, Blender, etc.)
     if not scaffolds and known_bridges:
